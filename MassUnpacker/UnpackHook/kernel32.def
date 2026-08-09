@@ -1,0 +1,15 @@
+LIBRARY kernel32
+EXPORTS
+GetModuleHandleW
+GetProcAddress
+CreateFileW
+WriteFile
+CloseHandle
+CreateDirectoryW
+GetEnvironmentVariableW
+VirtualProtect
+Sleep
+InterlockedIncrement
+InterlockedCompareExchange
+CreateThread
+GetLastError

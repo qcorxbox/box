@@ -1,0 +1,165 @@
+/* ============================================================
+   Q盒 · 全局设计系统 (WinUI / Fluent Design)
+   ============================================================ */
+
+:root {
+  /* Fluent 强调色（Q盒 紫） */
+  --accent: #6E4BF5;
+  --accent-2: #9D7BFF;
+  --accent-3: #4F6BED;
+  --accent-hover: #7C5CF7;
+  --accent-soft: rgba(110, 75, 245, 0.14);
+
+  /* Fluent 表面层级 */
+  --surface: #2B2B2B;
+  --surface-2: #383838;
+  --hover-bg: rgba(255, 255, 255, 0.06);
+  --nav-active-bg: rgba(110, 75, 245, 0.16);
+
+  /* 玻璃 / 边框 */
+  --glass: rgba(255, 255, 255, 0.04);
+  --glass-strong: rgba(255, 255, 255, 0.07);
+  --glass-border: rgba(255, 255, 255, 0.08);
+  --border-strong: rgba(255, 255, 255, 0.14);
+
+  /* 圆角（Fluent 标准：8 / 6 / 4） */
+  --radius: 8px;
+  --radius-sm: 6px;
+  --radius-xs: 4px;
+
+  /* 阴影（克制） */
+  --shadow: 0 2px 8px rgba(0, 0, 0, 0.22);
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.20);
+  --shadow-glow: 0 0 0 1px var(--accent-soft), 0 4px 16px rgba(110, 75, 245, 0.24);
+  --shadow-glow-2: 0 4px 16px rgba(157, 123, 255, 0.28);
+
+  /* 字体（Segoe UI 优先，贴合 WinUI） */
+  --font: "Segoe UI Variable Display", "Segoe UI", system-ui, -apple-system,
+    "Microsoft YaHei", "PingFang SC", sans-serif;
+
+  /* 旧组件兼容变量 */
+  --primary-color: var(--accent);
+  --text-muted: rgba(243, 243, 243, 0.62);
+}
+
+* {
+  margin: 0;
+  padding: 0;
+  box-sizing: border-box;
+}
+
+html,
+body,
+#app {
+  width: 100%;
+  height: 100%;
+}
+
+body {
+  font-family: var(--font);
+  color: #F3F3F3;
+  /* WinUI Mica 质感：极淡对角渐变，无动画 */
+  background:
+    radial-gradient(1200px 800px at 0% 0%, rgba(110, 75, 245, 0.10), transparent 55%),
+    radial-gradient(1000px 700px at 100% 100%, rgba(79, 107, 237, 0.08), transparent 55%),
+    linear-gradient(135deg, #1b1b1d 0%, #232327 100%);
+  background-attachment: fixed;
+  min-height: 100vh;
+  overflow: hidden;
+  transition: color 0.3s;
+}
+
+a {
+  font-weight: 500;
+  color: var(--accent);
+  text-decoration: none;
+  transition: color 0.2s;
+}
+
+a:hover {
+  color: var(--accent-2);
+}
+
+/* 渐变文字（Fluent 双紫） */
+.gradient-text {
+  background: linear-gradient(135deg, var(--accent-2), var(--accent));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+/* Fluent 卡片 */
+.glass {
+  background: var(--surface);
+  backdrop-filter: blur(8px) saturate(120%);
+  -webkit-backdrop-filter: blur(8px) saturate(120%);
+  border: 1px solid var(--glass-border);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow-sm);
+}
+
+/* Fluent 按钮 */
+button {
+  border-radius: var(--radius-xs);
+  border: 1px solid var(--border-strong);
+  padding: 0.55em 1.1em;
+  font-size: 0.92em;
+  font-weight: 600;
+  font-family: inherit;
+  background: var(--surface-2);
+  color: var(--text-color, #F3F3F3);
+  cursor: pointer;
+  transition: background 0.2s, border-color 0.2s, transform 0.1s;
+}
+
+button:hover {
+  background: var(--hover-bg);
+}
+
+button:active {
+  transform: translateY(1px);
+}
+
+button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 1px;
+}
+
+/* 滚动条（Fluent 细滚动条） */
+::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(255, 255, 255, 0.22);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(255, 255, 255, 0.36);
+  background-clip: padding-box;
+}
+
+/* 入场动画 */
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(14px);
+  }
+
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.fade-up {
+  animation: fadeUp 0.5s cubic-bezier(0.22, 1, 0.36, 1) both;
+}

@@ -1,0 +1,17 @@
+LIBRARY kernel32
+EXPORTS
+GetModuleHandleW
+GetProcAddress
+OpenProcess
+VirtualAllocEx
+WriteProcessMemory
+CreateRemoteThread
+WaitForSingleObject
+VirtualFreeEx
+CloseHandle
+GetLastError
+GetModuleFileNameW
+GetCommandLineW
+AttachConsole
+GetStdHandle
+WriteFile

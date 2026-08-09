@@ -1,0 +1,1 @@
+import{_ as o,a8 as t,m as n,e as r}from"./index-ptn-xfKl.js";const s={};function c(a,_){const e=n("Alert");return r(),t(e,{show:!0,message:"当前版本可能不包含此内容，请更新至最新版本。",location:"/"})}const m=o(s,[["render",c]]);export{m as default};

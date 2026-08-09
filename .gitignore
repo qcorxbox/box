@@ -1,0 +1,51 @@
+﻿# build output: ignore bin/obj at ANY level (covers Fantnel.Desktop etc.)
+bin/
+obj/
+Bin/
+Obj/
+
+# === build artifacts & publish ===
+/publish/
+/installer*/
+/installer/
+
+# === test / extracted installs ===
+/_testinstall/
+
+# === game/runtime cache (may appear anywhere) ===
+**/.game_cache/
+
+# === temp / diagnostic files ===
+*.log
+_*.log
+_*.txt
+_*.tmp
+_*.exe
+/_build_check_tmp/
+/_logo_tmp/
+/_is_extract/
+/_isl/
+
+# === IDE ===
+/.idea/
+/.run/
+
+# === generated / dumps / scratch ===
+/generated-images/
+/mass_dump/
+
+# === native build outputs (keep .cpp/.bat/.def/.py source) ===
+/MatrixNative/*.dll
+/MatrixNative/*.obj
+/MatrixNative/*.lib
+/MatrixNative/*.exp
+/MatrixNative/*.exe
+/MassUnpacker/**/*.exe
+/MassUnpacker/**/*.dll
+
+# === local AI memory ===
+/.workbuddy/
+
+# === node ===
+**/node_modules/
+/web/dist/
