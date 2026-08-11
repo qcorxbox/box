@@ -52,14 +52,19 @@ public class MgbSdk(string gameId) : IDisposable {
             throw new HttpRequestException("Response is empty");
         }
 
-        if ("200".Equals(dictionary["code"].ToString())) {
+        // 安全读取响应字段：API 响应可能不含 code/status/msg，直接字典索引会抛 KeyNotFoundException
+        // （"The given key was not present in the dictionary."），这里改用 TryGetValue 兜底。
+        dictionary.TryGetValue("code", out var codeObj);
+        var code = codeObj?.ToString();
+        if ("200".Equals(code)) {
             return;
         }
 
-        if (dictionary.TryGetValue("msg", out var msg)) {
+        if (dictionary.TryGetValue("msg", out var msg) && msg != null) {
             throw new HttpRequestException(msg.ToString());
         }
 
-        throw new HttpRequestException(dictionary["status"].ToString());
+        dictionary.TryGetValue("status", out var statusObj);
+        throw new HttpRequestException(statusObj?.ToString() ?? $"AuthSession 失败（code={code}）");
     }
 }

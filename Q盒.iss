@@ -27,7 +27,7 @@
 #define MyAppPublisher "涅槃科技"
 #define MyAppURL "http://localhost:13521"
 #define MyAppExeName "Q盒.exe"
-#define MySourceDir "publish\app2"
+#define MySourceDir "publish\app19"
 
 [Setup]
 AppId=f8acecf2-41be-474a-8097-b92fab8295e5
@@ -41,7 +41,7 @@ DefaultDirName={localappdata}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
 DisableDirPage=no
-OutputDir=installer6
+OutputDir=installer23
 OutputBaseFilename=Q盒_Setup
 SetupIconFile=favicon2.ico
 Compression=lzma2/max

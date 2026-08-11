@@ -1,6 +1,8 @@
 ﻿using System;
 using System.Text.Json;
 using System.Threading.Tasks;
+using Nirvana.Common;
+using Nirvana.Common.Manager;
 using Nirvana.Common.Utils;
 using Nirvana.Common.Utils.CodeTools;
 using Nirvana.Game.Launcher.Services.Java;
@@ -33,8 +35,42 @@ public static class ProxiesMessage {
      * @param id 游戏服务器ID
      * @param name 玩家名称
      */
-    public static async Task<RunningProxy> StartProxyAsyncTo(string id, string name, int port = 25565, string mode = "net")
+    public static async Task<RunningProxy> StartProxyAsyncTo(string id, string name, int port = 25565, string mode = "net", bool forceNoRelay = false)
     {
+        // GarlicProxy 模式：白端直连真服，由 GarlicProxy.dll 在白端进程内起 127.0.0.1:25565 桥接管。
+        // Q盒 不创建任何本地代理（25565 留给 GarlicProxy.dll，25566/25567 中继设施全部禁用，与中继模式互斥）。
+        // 但代理列表需展示该桥、玩家端也需知道连 127.0.0.1:25565，故登记一个「桥视图」代理。
+        if (NirvanaConfig.GetValue("matrix_garlic_proxy_enabled", () => true)) {
+            Log.Information("[代理] GarlicProxy 模式：登记白端进程内 GarlicProxy.dll 桥（127.0.0.1:25565）到代理列表，玩家端请连此地址；25566/25567 中继禁用");
+            var garlicProxy = new RunningProxy(null) {
+                Id = ActiveGameAndProxies.GetIndex(),
+                Account = InfoManager.GetGameAccount(),
+                ServerId = id,
+                NickName = name,
+                ServerName = name,
+                LocalAddress = "127.0.0.1",
+                LocalPort = 25565,
+                IsRental = "rental".Equals(mode),
+                IsGarlic = true
+            };
+            return ActiveGameAndProxies.Add(garlicProxy);
+        }
+        // 中继模式：Q盒 玩家端代理让出 25565 给第三方中继 DLL，改绑 matrix_relay_proxy_port（默认 25566）。
+        // 白端经此端口连 Q盒 代理（录制照常），注入白端的中继 DLL 把白端会话中继到 25565；
+        // 原生玩家端请直连 127.0.0.1:25565（DLL 中继）即可看到白端完整世界（含匹配/房间/其他玩家）。
+        // forceNoRelay=true 时强制跳过中继改绑：布吉岛「按 MASS 逻辑自己写连接」需要 Q盒 自有代理
+        // 留在 25565，由它同时承接白端占号与玩家复用，不依赖任何第三方 DLL 注入。
+        if (!forceNoRelay && NirvanaConfig.GetValue("matrix_relay_mode", () => true)) {
+            var relayPort = NirvanaConfig.GetValue("matrix_relay_proxy_port", () => 25566);
+            var bridgePort = NirvanaConfig.GetValue("matrix_relay_bridge_port", () => 25567);
+            Log.Warning("[中继] 中继模式开启：Q盒 玩家端代理改绑 {0}（让出 25565 给中继 DLL）。" +
+                        "玩家端请连 127.0.0.1:{1}（防崩桥）或 127.0.0.1:25565（DLL 直连）；" +
+                        "⚠ 切勿连接 {0} 代理本身（会经它去真·布吉岛占同一账号，把白端顶下线）",
+                relayPort, bridgePort);
+            port = relayPort;
+            RelaySanitizeBridge.StartIfRelay();
+        }
+
         if ("rental".Equals(mode)) {
             return await StartProxyAsyncRental(id, name, port);
         }

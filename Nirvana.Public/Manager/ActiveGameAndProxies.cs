@@ -117,6 +117,16 @@ public static class ActiveGameAndProxies {
         }
     }
 
+    // 添加已启动代理（GarlicProxy 桥视图：无 Q盒 Interceptor，仅用于代理列表展示与玩家端连接目标）
+    public static RunningProxy Add(RunningProxy proxy)
+    {
+        lock (SafeLock) {
+            ActiveProxies.Add(proxy);
+            DisposeActive();
+            return proxy;
+        }
+    }
+
     // 添加已启动白端游戏
     public static void Add(LauncherService launcherService)
     {

@@ -49,3 +49,34 @@ _*.exe
 # === node ===
 **/node_modules/
 /web/dist/
+/web/dist_new/
+
+# === temp scripts / scratch data (not source) ===
+_*.ps1
+_*.json
+_*.py
+_*.csv
+/_buildobj/
+/_jartest/
+/_ref/
+
+# === generated installer copies (keep template Q盒.iss only) ===
+/_q*_tmp.iss
+/Q盒[0-9]*.iss
+
+# === large runtime dirs & backups (NEVER commit — exceed GitHub limits) ===
+/shadow/
+/mods/
+/_mods_bak/
+/_mods_dup/
+/托盒.zip
+
+# === Windows reserved-name stray file (mis-created) ===
+/NUL
+
+# === GarlicProxy native build outputs (keep .cpp/.c/.h/.sh/.bat source) ===
+/GarlicV2-Deobf-main/build_mingw/
+/GarlicV2-Deobf-main/build_cl/
+/GarlicV2-Deobf-main/build/
+/GarlicV2-Deobf-main/**/*.o
+/GarlicV2-Deobf-main/**/*.obj

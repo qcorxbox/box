@@ -45,9 +45,12 @@ public static class GameVersionUtil {
         }, {
             "1.18",
             EnumGameVersion.V_1_18
-        }, {
+        },         {
             "1.20",
             EnumGameVersion.V_1_20
+        }, {
+            "1.20.6",
+            EnumGameVersion.V_1_20_6
         }, {
             "1.21",
             EnumGameVersion.V_1_21

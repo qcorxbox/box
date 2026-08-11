@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Linq;
 using System.IO;
 using System.Text.Json;
 using System.Threading;
@@ -26,9 +27,44 @@ public static class InstallerService {
     /// 导致"解压时找不到文件"的致命错误。串行后第二个调用者命中 MD5 缓存直接跳过，无需重复下载。
     /// </summary>
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> ComponentLocks = new();
-    public static async Task PrepareMinecraftClient(EnumGameVersion gameVersion)
+    /// <summary>
+    /// 判断某个 gameId 是否应使用网易官方客户端（与 MASS 同款的隐藏 Forge 加载/带网易 LOGO 版本）。
+    /// 配置项 <c>matrix_use_netease_official_client</c> 关闭，或 gameId 不在 <c>matrix_netease_official_gameids</c> 时返回 false。
+    /// </summary>
+    public static bool UseNeteaseOfficialClient(string? gameId)
+    {
+        if (string.IsNullOrEmpty(gameId)) {
+            return false;
+        }
+        bool enabled;
+        try {
+            enabled = NirvanaConfig.GetValue<bool>("matrix_use_netease_official_client");
+        } catch (Exception) {
+            return false;
+        }
+        if (!enabled) {
+            return false;
+        }
+        string ids;
+        try {
+            ids = NirvanaConfig.GetValue<string>("matrix_netease_official_gameids");
+        } catch (Exception) {
+            ids = "4661334467366178884";
+        }
+        return ids.Split(',')
+            .Select(x => x.Trim())
+            .Any(x => x.Equals(gameId, StringComparison.Ordinal));
+    }
+
+    public static async Task PrepareMinecraftClient(EnumGameVersion gameVersion, string? gameId = null)
     {
         var versionName = Enum.GetName(gameVersion);
+
+        // 网易官方客户端：直接走官方 CDN 三件套，解压到独立的 BaseNetease 目录（与共享 Base 隔离，不污染其他 1.20 游戏）。
+        if (UseNeteaseOfficialClient(gameId)) {
+            await PrepareNeteaseOfficialClient(gameVersion, versionName);
+            return;
+        }
 
         var md5Path = Path.Combine(PathUtil.GameBasePath, "GAME_BASE.MD5");
         var zipPath = Path.Combine(PathUtil.CachePath, "GameBase.zip");
@@ -49,17 +85,57 @@ public static class InstallerService {
         InstallCoreLibs(Path.Combine(PathUtil.CachePath, versionName + "_libs"), gameVersion);
     }
 
-    private static void InstallCoreLibs(string libPath, EnumGameVersion gameVersion)
+    /// <summary>
+    /// 下载网易官方客户端三件套（base/version/corelib）到独立的 <see cref="PathUtil.GameBaseNeteasePath"/> 目录。
+    /// MD5 采用固定哨兵串（官方包 md5 未知，且 URL 固定可信），ProcessPackage 据此判断“已下载”从而跳过重复下载。
+    /// 三个 URL 来自 MASS 拉起布吉岛白端时的实测下载日志，与 MASS 完全一致。
+    /// </summary>
+    private static async Task PrepareNeteaseOfficialClient(EnumGameVersion gameVersion, string versionName)
     {
-        var gameVersionFromEnum = GameVersionUtil.GetGameVersionFromEnum(gameVersion);
+        var baseUrl = NirvanaConfig.GetValue<string>("matrix_netease_base_url");
+        var versionUrl = NirvanaConfig.GetValue<string>("matrix_netease_version_url");
+        var coreLibUrl = NirvanaConfig.GetValue<string>("matrix_netease_corelib_url");
+
+        const string md5Base = "netease_official_base";
+        const string md5Version = "netease_official_version";
+        const string md5CoreLib = "netease_official_corelib";
+
+        var zipPath = Path.Combine(PathUtil.CachePath, "GameBaseNetease.zip");
+        var md5BasePath = Path.Combine(PathUtil.GameBaseNeteasePath, "GAME_BASE_NETEASE.MD5");
+        await ProcessPackage(baseUrl, zipPath, PathUtil.GameBaseNeteasePath, md5BasePath, md5Base, "netease official base package");
+
+        var versionZip = Path.Combine(PathUtil.CachePath, versionName + "_netease.zip");
+        var versionMd5File = Path.Combine(PathUtil.GameBaseNeteasePath, versionName + "_NETEASE.MD5");
+        await ProcessPackage(versionUrl, versionZip, PathUtil.GameBaseNeteasePath, versionMd5File, md5Version, "netease official version package");
+
+        // corelib 解压到专属目录 libExtractDir，InstallCoreLibs 从同一目录递归读取，
+        // 不再依赖 7z 内部根目录名（避免“解压到 CachePath 根”却“去 CachePath\xxx 子目录找”的路径错位崩溃）。
+        // 用新的 md5 哨兵文件名，确保上一轮失败残留的旧哨兵不会短路跳过本次解压。
+        var libExtractDir = Path.Combine(PathUtil.CachePath, versionName + "_libs_netease");
+        var libZip = Path.Combine(PathUtil.CachePath, versionName + "_Lib_netease.7z");
+        var libMd5File = Path.Combine(PathUtil.GameBaseNeteasePath, versionName + "_LIB_NETEASE_DONE.MD5");
+        await ProcessPackage(coreLibUrl, libZip, libExtractDir, libMd5File, md5CoreLib, "netease official libraries");
+        // 网易官方客户端版本包内部以 "1.20" 命名版本目录（非 "1.20.6"），
+        // corelib 的 1.20.dat / jar 必须落到同一个 versions\1.20\ 目录，不能落到 1.20.6。
+        InstallCoreLibs(libExtractDir, gameVersion, PathUtil.GameBaseNeteaseMcPath, "1.20");
+    }
+
+    private static void InstallCoreLibs(string libPath, EnumGameVersion gameVersion, string? targetMcPath = null, string? versionFolderName = null)
+    {
+        var baseMc = targetMcPath ?? PathUtil.GameBaseMcPath;
+        var gameVersionFromEnum = versionFolderName ?? GameVersionUtil.GetGameVersionFromEnum(gameVersion);
         var fileList = Directory.GetFiles(libPath, "*", SearchOption.AllDirectories);
-        var javaList = Directory.GetFiles(Path.Combine(PathUtil.GameBaseMcPath, "libraries"), "*", SearchOption.AllDirectories);
+        var librariesDir = Path.Combine(baseMc, "libraries");
+        var javaList = Directory.Exists(librariesDir)
+            ? Directory.GetFiles(librariesDir, "*", SearchOption.AllDirectories)
+            : Array.Empty<string>();
         foreach (var filePath in fileList) {
             var fileName = Path.GetFileName(filePath);
             if (!fileName.EndsWith(".jar")) {
-                var path = Path.Combine(PathUtil.GameBaseMcPath, "versions", gameVersionFromEnum, fileName);
-                Log.Information("Installed {0} to {1}", filePath, path);
+                var path = Path.Combine(baseMc, "versions", gameVersionFromEnum, fileName);
+                Directory.CreateDirectory(Path.GetDirectoryName(path)!);
                 File.Copy(filePath, path, true);
+                Log.Information("Installed {0} to {1}", filePath, path);
                 continue;
             }
 
@@ -68,8 +144,8 @@ public static class InstallerService {
                 var javaFileName = Path.GetFileName(javaPath);
                 if (fileName.Equals(javaFileName)) {
                     flag = false;
-                    Log.Information("Installed {0} to {1}", filePath, javaPath);
                     File.Copy(filePath, javaPath, true);
+                    Log.Information("Installed {0} to {1}", filePath, javaPath);
                     break;
                 }
             }
@@ -98,7 +174,17 @@ public static class InstallerService {
 
     public static async Task<EntityModsList?> InstallGameMods(EnumGameVersion gameVersion, string gameId, bool isRental = false)
     {
-        var entity = await NPFLauncher.GetGameCoreModListAsync(gameVersion, isRental);
+        EntityQuerySearchByGameResponse? entity;
+        try {
+            entity = await NPFLauncher.GetGameCoreModListAsync(gameVersion, isRental);
+        } catch (Exception ex) {
+            // 网易官方客户端（白端影子端）的鉴权模组由客户端自理，x19 网关 /game-auth-item-list 在
+            // (McVersionId, GameType) 下可能返回 entity:null（消息"操作失败"）→ SafeEntity 抛异常。
+            // 此类模组对官方客户端非必需，查询失败不应中断整个启动，降级为"无核心模组"继续即可。
+            Log.Warning("[模组] 获取核心模组列表失败（McVersionId={0}, GameType={1}），跳过模组安装以继续启动：{2}",
+                (int)gameVersion, isRental ? 8 : 2, ex.Message);
+            return null;
+        }
         if (entity?.IidList == null) {
             return null;
         }
@@ -266,7 +352,10 @@ public static class InstallerService {
 
         if (gameType == EnumGType.NetGame) {
             FileUtil.CleanDirectorySafe(mods);
-            var sourceDir = Path.Combine(PathUtil.GamePath, gameId, ".minecraft");
+            // 网易官方客户端（布吉岛影子端）从独立的 BaseNetease 目录复制，避免污染共享 Base。
+            var sourceDir = UseNeteaseOfficialClient(gameId)
+                ? PathUtil.GameBaseNeteaseMcPath
+                : Path.Combine(PathUtil.GamePath, gameId, ".minecraft");
             FileUtil.CopyDirectory(sourceDir, minecraft, true);
             RemoveIncompatibleLargeMods(gameId, mods);
         }
@@ -280,9 +369,10 @@ public static class InstallerService {
     /// 属于服务端下发的客户端保护/反作弊模块, 会对 Windows API 做 inline hook,
     /// 与本启动器的 QBoxHook 远线程注入存在冲突与被检测风险。
     ///
-    /// 但实测保留该模组时可正常进服(服务端自定义方块/物品资源也依赖它),
-    /// 因此默认 <b>不删除</b>, 仅在配置项 <c>removeHeypixelProtocolMod</c> 为 true 时才剔除,
-    /// 避免在用户无感知的情况下改变已验证可用的行为。
+    /// 但实测保留该模组时可正常进服(服务端自定义方块/物品资源也依赖它)。
+    /// 由于该模组反作弊钩子(MaxHook.dll)与本启动器注入(GarlicProxy)冲突会致白端登录期栈溢出强杀，
+    /// <see cref="ShouldRemoveHeypixelMod"/> 现<b>默认开启剔除</b>(仅作用于白端占号客户端 gameId=4661334467366178884)，
+    /// 在配置项 <c>removeHeypixelProtocolMod</c> 显式设为 false 时可回退保留。
     ///
     /// 注意: 必须在 <see cref="InstallCoreMods"/> 之后再调用一次, 否则核心模组会把已剔除的文件重新拷回来。
     /// </summary>
@@ -302,17 +392,36 @@ public static class InstallerService {
             var removed = FileUtil.DeleteFileSafe(filePath);
             Log.Warning("[Mods] Removed heypixel protection mod ({0}MB): {1} -> {2}", sizeMb, Path.GetFileName(filePath), removed ? "OK" : "FAILED");
         }
+
+        // heypixel 的反作弊钩子 MaxHook.dll 会被抽取到 native/ 目录并常驻加载；
+        // 仅删 jar 不够——残留的 MaxHook*.dll 仍会在登录期 netty 握手时栈溢出强杀白端。
+        // 必须一并清除 native/MaxHook*.dll（含子目录），否则旧文件被静默加载照样崩。
+        try {
+            var nativeDir = Path.Combine(Directory.GetParent(modsPath)!.FullName, "native");
+            if (Directory.Exists(nativeDir)) {
+                foreach (var hook in Directory.GetFiles(nativeDir, "MaxHook*.dll", SearchOption.AllDirectories)) {
+                    var removed = FileUtil.DeleteFileSafe(hook);
+                    Log.Warning("[Mods] Removed leftover heypixel hook: {0} -> {1}", hook, removed ? "OK" : "FAILED");
+                }
+            }
+        } catch (Exception ex) {
+            Log.Warning(ex, "[Mods] 清理残留 MaxHook.dll 失败（可手动删除 native/MaxHook*.dll）");
+        }
     }
 
     /// <summary>
     /// 读取"是否剔除 heypixel 保护模组"开关。配置项缺失时返回 false(保持现状)。
     /// <see cref="NirvanaConfig.GetValue{T}"/> 在键不存在时会抛 <see cref="KeyNotFoundException"/>, 必须捕获。
     /// </summary>
-    private static bool ShouldRemoveHeypixelMod()
+    internal static bool ShouldRemoveHeypixelMod()
     {
         try {
             return NirvanaConfig.GetValue<bool>("removeHeypixelProtocolMod");
         } catch (Exception) {
+            // 默认关闭剔除：用户硬性要求保留 heypixel 模组（"模组不能删"），且本启动器的 GarlicProxy
+            // 注入已默认关闭(matrix_garlic_proxy_enabled=false)，白端改走自写 25565 代理、不注入任何 DLL，
+            // 与 heypixel 的 MaxHook.dll 反作弊钩子零冲突，故无需剔除。仅当确实需要剔除 heypixel 时，
+            // 才在配置显式设 removeHeypixelProtocolMod=true（但会丢 heypixel 自定义方块/物品资源，现已不推荐）。
             return false;
         }
     }

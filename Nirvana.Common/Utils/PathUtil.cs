@@ -28,6 +28,11 @@ public static class PathUtil {
     public static readonly string GameBasePath = Path.Combine(GamePath, "Base");
     public static readonly string GameBaseMcPath = Path.Combine(GameBasePath, ".minecraft");
 
+    // 网易官方客户端专用基础目录（与共享 Base 隔离，避免污染其他 1.20 游戏）。
+    // 仅当 gameId 命中 matrix_netease_official_gameids 且开关开启时，布吉岛影子端使用它。
+    public static readonly string GameBaseNeteasePath = Path.Combine(GamePath, "BaseNetease");
+    public static readonly string GameBaseNeteaseMcPath = Path.Combine(GameBaseNeteasePath, ".minecraft");
+
     public static readonly string GameModsPath = Path.Combine(CachePath, "GameMods");
 
     public static readonly string CppGamePath = Path.Combine(CachePath, "CppGame");

@@ -1,0 +1,167 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Q盒 · 白端注入</title>
+<style>
+  :root{
+    --bg:#12101a; --panel:#1b1826; --line:#2c2740; --txt:#ece9f6;
+    --dim:#9a93b5; --acc:#8b6cf0; --acc2:#a98bff;
+    --ok:#3ecf8e; --warn:#f0b429; --err:#f0556e;
+  }
+  *{box-sizing:border-box}
+  body{margin:0;background:var(--bg);color:var(--txt);
+    font:14px/1.6 "Microsoft YaHei","Segoe UI",system-ui,sans-serif;
+    display:flex;align-items:center;justify-content:center;min-height:100vh;padding:24px}
+  .card{width:100%;max-width:520px;background:var(--panel);border:1px solid var(--line);
+    border-radius:16px;padding:28px 26px;box-shadow:0 18px 50px rgba(0,0,0,.45)}
+  h1{margin:0 0 4px;font-size:19px;letter-spacing:.5px}
+  .sub{color:var(--dim);font-size:12.5px;margin-bottom:20px}
+  .rows{border:1px solid var(--line);border-radius:12px;overflow:hidden;margin-bottom:18px}
+  .row{display:flex;align-items:center;justify-content:space-between;
+    padding:11px 14px;border-bottom:1px solid var(--line);font-size:13px}
+  .row:last-child{border-bottom:0}
+  .row .k{color:var(--dim)}
+  .row .v{font-weight:600;display:flex;align-items:center;gap:7px;max-width:62%;
+    text-align:right;word-break:break-all}
+  .dot{width:8px;height:8px;border-radius:50%;background:var(--dim);flex:none}
+  .dot.ok{background:var(--ok);box-shadow:0 0 8px var(--ok)}
+  .dot.no{background:var(--err)}
+  .dot.wait{background:var(--warn);animation:bl 1s infinite}
+  @keyframes bl{50%{opacity:.28}}
+  .msg{background:#161327;border:1px solid var(--line);border-radius:10px;
+    padding:11px 13px;font-size:12.5px;color:var(--dim);margin-bottom:16px;min-height:40px}
+  button{width:100%;padding:13px;border:0;border-radius:11px;font-size:15px;font-weight:700;
+    cursor:pointer;color:#fff;background:linear-gradient(135deg,var(--acc),var(--acc2));
+    transition:.18s;letter-spacing:.5px}
+  button:hover:not(:disabled){filter:brightness(1.12);transform:translateY(-1px)}
+  button:disabled{background:#2a2540;color:#6b6485;cursor:not-allowed;transform:none}
+  .foot{display:flex;align-items:center;justify-content:space-between;margin-top:13px;
+    font-size:12px;color:var(--dim)}
+  label{display:flex;align-items:center;gap:6px;cursor:pointer;user-select:none}
+  #log{margin-top:14px;max-height:130px;overflow:auto;font:12px/1.55 Consolas,monospace;
+    color:#8d86ab;background:#141122;border:1px solid var(--line);border-radius:9px;
+    padding:9px 11px;white-space:pre-wrap;display:none}
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>白端注入控制台</h1>
+  <div class="sub">等待白端进入「布吉岛」大厅后，点击下方按钮完成注入</div>
+
+  <div class="rows">
+    <div class="row"><span class="k">白端进程</span>
+      <span class="v"><i class="dot" id="d-alive"></i><span id="v-alive">检测中…</span></span></div>
+    <div class="row"><span class="k">游戏窗口</span>
+      <span class="v"><i class="dot" id="d-win"></i><span id="v-win">-</span></span></div>
+    <div class="row"><span class="k">已进布吉岛</span>
+      <span class="v"><i class="dot" id="d-buji"></i><span id="v-buji">-</span></span></div>
+    <div class="row"><span class="k">注入状态</span>
+      <span class="v"><i class="dot" id="d-inj"></i><span id="v-inj">未注入</span></span></div>
+    <div class="row"><span class="k">窗口标题</span>
+      <span class="v" id="v-title" style="font-weight:400;color:var(--dim)">-</span></div>
+  </div>
+
+  <div class="msg" id="msg">正在连接 Q盒 后端…</div>
+
+  <button id="btn" disabled>等待进入布吉岛…</button>
+
+  <div class="foot">
+    <label><input type="checkbox" id="force" /> 强制注入（跳过时机校验）</label>
+    <span id="pid">PID -</span>
+  </div>
+  <div id="log"></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const qs = new URLSearchParams(location.search);
+const PID = qs.get('pid') || -1;
+let busy = false, done = false;
+
+function log(t){
+  const el = $('log'); el.style.display = 'block';
+  el.textContent += (el.textContent ? '\n' : '') + '[' + new Date().toLocaleTimeString() + '] ' + t;
+  el.scrollTop = el.scrollHeight;
+}
+function mark(dot, val, waiting){
+  const e = $(dot); e.className = 'dot ' + (val ? 'ok' : (waiting ? 'wait' : 'no'));
+}
+
+async function poll(){
+  if (busy || done) return;
+  try {
+    const r = await fetch('/api/gamelaunch/white/status?pid=' + PID, {cache:'no-store'});
+    const j = await r.json();
+    const d = j.data || j.Data || {};
+    render(d);
+  } catch (e) {
+    $('msg').textContent = '无法连接 Q盒 后端（' + e.message + '），请确认 Q盒 正在运行。';
+    mark('d-alive', false, false);
+  }
+}
+
+function render(d){
+  const alive = !!d.alive, win = !!d.window_ready, buji = !!d.in_bujidao;
+  const inj = !!d.injected, can = !!d.can_inject;
+
+  mark('d-alive', alive, !alive);
+  $('v-alive').textContent = alive ? '运行中' : '未检测到';
+  mark('d-win', win, alive && !win);
+  $('v-win').textContent = win ? '已显示' : (alive ? '加载中…' : '-');
+  mark('d-buji', buji, win && !buji);
+  $('v-buji').textContent = buji ? '是' : (win ? '尚未进入' : '-');
+  mark('d-inj', inj, false);
+  $('v-inj').textContent = inj ? '已注入 ✓' : '未注入';
+  $('v-title').textContent = d.window_title || '-';
+  $('pid').textContent = 'PID ' + (d.pid > 0 ? d.pid : '-');
+  $('msg').textContent = d.message || '';
+
+  const btn = $('btn');
+  if (inj){
+    done = true; btn.disabled = true; btn.textContent = '注入完成 ✓';
+    return;
+  }
+  const force = $('force').checked;
+  btn.disabled = !(can || (force && alive));
+  btn.textContent = can ? '已进入布吉岛，立即注入'
+    : (force && alive ? '强制注入' : (alive ? '等待进入布吉岛…' : '等待白端启动…'));
+}
+
+$('force').addEventListener('change', poll);
+
+$('btn').addEventListener('click', async () => {
+  if (busy) return;
+  busy = true;
+  const btn = $('btn');
+  btn.disabled = true; btn.textContent = '注入中…';
+  try {
+    const force = $('force').checked ? 'true' : 'false';
+    const r = await fetch('/api/gamelaunch/white/inject?pid=' + PID + '&force=' + force, {cache:'no-store'});
+    const j = await r.json();
+    const d = j.data || j.Data || {};
+    if (d.ok){
+      done = true;
+      btn.textContent = '注入完成 ✓';
+      $('msg').textContent = '注入成功，DLL：' + (d.dll || '-');
+      mark('d-inj', true, false); $('v-inj').textContent = '已注入 ✓';
+      log('注入成功 → ' + (d.dll || ''));
+    } else {
+      btn.textContent = '重试注入';
+      btn.disabled = false;
+      $('msg').textContent = '注入失败：' + (d.reason || '未知原因');
+      log('注入失败：' + (d.reason || '未知'));
+    }
+  } catch (e) {
+    btn.textContent = '重试注入'; btn.disabled = false;
+    $('msg').textContent = '请求失败：' + e.message;
+    log('请求异常：' + e.message);
+  } finally { busy = false; }
+});
+
+poll();
+setInterval(poll, 1000);
+</script>
+</body>
+</html>
