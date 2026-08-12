@@ -10,7 +10,6 @@ using Microsoft.Extensions.FileProviders;
 using Microsoft.Extensions.Logging;
 using Nirvana.Common;
 using Nirvana.Common.Utils;
-using Nirvana.Game.Launcher.Matrix;
 using Nirvana.Public.Utils;
 using Nirvana.Public.Utils.ViewLogger;
 using Serilog;

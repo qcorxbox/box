@@ -4,16 +4,16 @@ using Nirvana.Development;
 namespace Nirvana.Public.Entities.NEL;
 
 public class RunningProxy : EntityProxyBase {
-    public readonly Interceptor? Interceptor;
+    public readonly Interceptor Interceptor;
 
-    public RunningProxy(Interceptor? interceptor = null)
+    public RunningProxy(Interceptor interceptor)
     {
         Interceptor = interceptor;
-        IsRental = interceptor?.CurrentConfig.IsRental ?? false;
-        NickName = interceptor?.CurrentConfig.NickName ?? string.Empty;
-        LocalPort = interceptor?.CurrentConfig.LocalPort ?? 25565;
-        ServerName = interceptor?.CurrentConfig.ServerName ?? string.Empty;
-        LocalAddress = interceptor?.CurrentConfig.LocalAddress ?? "127.0.0.1";
+        IsRental = Interceptor.CurrentConfig.IsRental;
+        NickName = Interceptor.CurrentConfig.NickName;
+        LocalPort = Interceptor.CurrentConfig.LocalPort;
+        ServerName = Interceptor.CurrentConfig.ServerName;
+        LocalAddress = Interceptor.CurrentConfig.LocalAddress;
     }
 
     [JsonPropertyName("is_rental")]
@@ -30,7 +30,7 @@ public class RunningProxy : EntityProxyBase {
 
     [JsonPropertyName("nick_name")]
     [JsonInclude]
-    internal string NickName { get; init; }
+    private string NickName { get; init; }
 
     [JsonPropertyName("server_name")]
     [JsonInclude]
@@ -39,16 +39,12 @@ public class RunningProxy : EntityProxyBase {
     [JsonPropertyName("server_id")]
     public string ServerIdValue => ServerId ?? string.Empty;
 
-    [JsonPropertyName("is_garlic")]
-    [JsonInclude]
-    public bool IsGarlic { get; init; }
-
     /**
      * 关闭服务
      */
     public void Shutdown()
     {
-        Interceptor?.ShutdownAsync();
+        Interceptor.ShutdownAsync();
     }
 
     /**

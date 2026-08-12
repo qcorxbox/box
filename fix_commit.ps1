@@ -56,23 +56,59 @@ if ($svc) {
     Write-Host "  - 未找到 DtsApo4Service（本机可能未装 Realtek DTS），跳过" -ForegroundColor Gray
 }
 
-# --- 2) 调大页面文件(虚拟内存) ---
+# --- 2) 把页面文件放到「剩余空间最大的盘」，抬高系统提交上限 ---
+# ⚠️ 旧版这里写死操作 C 盘、且 C 盘 <20GB 就整步跳过 —— 而真实故障恰恰是【C 盘被写满】：
+#    C: 129GB 盘仅剩 388MB 时，系统托管的 pagefile.sys 卡在 6286MB 涨不上去，
+#    提交上限被硬顶住 → 白端 JVM 一分堆就被 OS 拒绝 → 退出码 -1、无窗口。
+#    旧逻辑在这种情况下直接跳过，等于对真凶完全无效。
+#    现改为：自动挑「剩余空间最大、且当前未承载页面文件」的固定磁盘追加页面文件。
 Write-Host ""
-Write-Host "[2/2] 调大页面文件(虚拟内存)..." -ForegroundColor Yellow
-$cDrive = Get-PSDrive -Name C -ErrorAction SilentlyContinue
-$freeGB = if ($cDrive) { [math]::Round($cDrive.Free / 1GB) } else { 0 }
-if ($freeGB -lt 20) {
-    Write-Host "  [FAIL] C 盘可用空间仅 ${freeGB}GB，不足以安全扩容页面文件，跳过此步" -ForegroundColor Red
+Write-Host "[2/2] 在剩余空间最大的磁盘上配置页面文件..." -ForegroundColor Yellow
+
+$key = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"
+$cur = @((Get-ItemProperty $key).PagingFiles | Where-Object { $_ })
+$sysRoot = ([System.IO.Path]::GetPathRoot($env:SystemRoot))
+
+# 解析当前页面文件所在的盘（"?:" 表示系统盘）
+$hostRoots = @()
+foreach ($e in $cur) {
+    $p = ($e -split '\s+')[0]
+    $r = if ($p.StartsWith('?:')) { $sysRoot } else { [System.IO.Path]::GetPathRoot($p) }
+    if ($r -and ($hostRoots -notcontains $r)) { $hostRoots += $r }
+}
+Write-Host ("  当前配置：" + (if ($cur.Count) { $cur -join ' | ' } else { '（未配置）' })) -ForegroundColor Gray
+foreach ($r in $hostRoots) {
+    $d = Get-PSDrive -Name $r.Substring(0,1) -ErrorAction SilentlyContinue
+    if ($d) { Write-Host ("  宿主盘 $r 可用 " + [math]::Round($d.Free/1GB,1) + "GB") -ForegroundColor Gray }
+}
+
+# 挑「未承载页面文件、剩余空间最大」的固定磁盘
+$cand = Get-CimInstance Win32_LogicalDisk -Filter "DriveType=3" | ForEach-Object {
+    [pscustomobject]@{ Root = ($_.DeviceID + '\'); Letter = $_.DeviceID; FreeGB = [math]::Round($_.FreeSpace/1GB,1) }
+} | Where-Object { $hostRoots -notcontains $_.Root } | Sort-Object FreeGB -Descending | Select-Object -First 1
+
+if (-not $cand -or $cand.FreeGB -lt 12) {
+    $best = if ($cand) { "$($cand.Letter) 仅 $($cand.FreeGB)GB" } else { "无可用候选盘" }
+    Write-Host "  [FAIL] 找不到可追加页面文件的磁盘（需 ≥12GB 可用；$best）。请先清理磁盘空间。" -ForegroundColor Red
 } else {
-    $key = "HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management"
-    $cur = (Get-ItemProperty $key).PagingFiles
-    $new = "C:\pagefile.sys 8192 16384"
-    if ($cur -eq $new) {
-        Write-Host "  - 页面文件已是 $new，无需修改" -ForegroundColor Gray
+    # 上限 ≤16GB，且给目标盘留 4GB 不动；初始 4GB
+    $maxMb = [math]::Min(16384, [math]::Max(2048, [int](($cand.FreeGB - 4) * 1024)))
+    $initMb = [math]::Min(4096, $maxMb)
+    $newEntry = "$($cand.Letter)\pagefile.sys $initMb $maxMb"
+
+    if ($cur -contains $newEntry) {
+        Write-Host "  - 页面文件已是 $newEntry，无需修改" -ForegroundColor Gray
     } else {
-        Set-ItemProperty -Path $key -Name PagingFiles -Value $new
-        Write-Host "  [OK] 已设置页面文件为 $new（初始 8GB / 最大 16GB）" -ForegroundColor Green
-        Write-Host "  [!] 此更改需【重启电脑】后生效" -ForegroundColor Yellow
+        # 系统托管模式下 Windows 会忽略手工条目，必须先关掉自动托管
+        $cs = Get-CimInstance Win32_ComputerSystem
+        if ($cs.AutomaticManagedPagefile) {
+            $cs.AutomaticManagedPagefile = $false
+            Set-CimInstance -InputObject $cs
+            Write-Host "  - 已关闭「自动管理页面文件」（否则手工条目会被忽略）" -ForegroundColor Gray
+        }
+        Set-ItemProperty -Path $key -Name PagingFiles -Value ($cur + $newEntry)
+        Write-Host "  [OK] 已在 $($cand.Letter) 追加页面文件：$newEntry（该盘可用 $($cand.FreeGB)GB）" -ForegroundColor Green
+        Write-Host "  [!] 新增页面文件需【重启电脑】后生效，重启后提交上限将提升约 ${maxMb}MB" -ForegroundColor Yellow
     }
 }
 

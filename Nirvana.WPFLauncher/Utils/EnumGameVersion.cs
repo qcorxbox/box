@@ -80,6 +80,10 @@ public enum EnumGameVersion : uint {
     V_1_20 = 1020000, // 0x000F9060
 
     // ReSharper disable once InconsistentNaming
+    [XmlEnum(Name = "1.20.1")]
+    V_1_20_1 = 1020001,
+
+    // ReSharper disable once InconsistentNaming
     [XmlEnum(Name = "1.20.6")]
     V_1_20_6 = 1020006, // 0x000F9066
 

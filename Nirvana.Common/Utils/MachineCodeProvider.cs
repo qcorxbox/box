@@ -1,12 +1,10 @@
 using System;
-using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Net.NetworkInformation;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
-using System.Text.Json;
 using Microsoft.Win32;
 using Nirvana.Common;
 
@@ -105,62 +103,28 @@ public static class MachineCodeProvider {
         }
     }
 
-    /// <summary>机器码长度（十六进制字符数）：8 位大写 hex = 32 bit，例如 "CA336EB0"。</summary>
-    public const int MachineCodeHexLength = 8;
-
-    /// <summary>
-    /// 计算真实 Native 机器码：<b>系统盘卷序列号的 8 位大写十六进制</b>，例如 "16C02A1B"。
-    ///
-    /// ⚠️ 格式铁律：网易 / 布吉岛的机器码是 <b>8 位大写 hex（32 bit）</b>，形如 "CA336EB0"，
-    ///   本质就是 Windows 卷序列号（<c>GetVolumeInformation</c> 返回的 DWORD，即资源管理器 / dir 命令
-    ///   显示的 "XXXX-XXXX" 去掉连字符）。历史实现曾错写成 SHA1(40 位) 和 MD5(32 位)，
-    ///   长度都非法 —— device_code.json / SAuth(DeviceId/Udid/ClientLoginSn) 里字段长度对不上，
-    ///   服务端会直接判为无效设备，占号会话与玩家端复用全部失效。
-    ///
-    /// 卷序列号采集失败（返回 0）时，退回到 MD5(MAC|MachineGuid) 取前 4 字节 -> 同样 8 位大写 hex，
-    /// 保证既绑定真实硬件（稳定、跨次启动不变）又长度合法。
-    /// </summary>
+    /// <summary>计算真实 Native 机器码（卷序列号 + MAC + MachineGuid -> SHA1 十六进制）。</summary>
     public static string ComputeNativeMachineCode() {
-        var serial = GetSystemDriveSerial();
-        if (serial != 0) {
-            return serial.ToString("X8"); // 8 位大写 hex，如 16C02A1B
+        var raw = $"{GetSystemDriveSerial()}|{GetMacAddress()}|{GetMachineGuid()}";
+        using var sha1 = SHA1.Create();
+        var hash = sha1.ComputeHash(Encoding.UTF8.GetBytes(raw));
+        var sb = new StringBuilder(hash.Length * 2);
+        foreach (var b in hash) {
+            sb.Append(b.ToString("x2"));
         }
 
-        // 兜底：卷序列号拿不到时，用其余硬件指纹派生一个稳定的 32 bit 值
-        var raw = $"{GetMacAddress()}|{GetMachineGuid()}";
-        if (string.IsNullOrEmpty(GetMacAddress()) && string.IsNullOrEmpty(GetMachineGuid())) {
-            return string.Empty; // 完全采集不到，交由调用方走随机兜底
-        }
-
-        var hash = MD5.HashData(Encoding.UTF8.GetBytes(raw));
-        var v = (uint)((hash[0] << 24) | (hash[1] << 16) | (hash[2] << 8) | hash[3]);
-        return v.ToString("X8");
+        return sb.ToString();
     }
 
-    /// <summary>生成随机伪装机器码：4 字节 -> 8 位大写 hex（与真实卷序列号形态一致）。</summary>
+    /// <summary>生成随机伪装机器码（仿 Mass GenerateRandomDiskStoreInfo：16 字节 -> 32 位 hex）。</summary>
     public static string GenerateRandomDiskStoreInfo() {
-        var bytes = RandomNumberGenerator.GetBytes(4);
-        var v = (uint)((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]);
-        return v.ToString("X8");
-    }
-
-    /// <summary>
-    /// 校验字符串是否是合法机器码（严格 8 位十六进制）。
-    /// 用于识别并丢弃历史遗留的非法值（32 位 MD5 / 40 位 SHA1 / 32 位随机 GUID）。
-    /// </summary>
-    public static bool IsValidMachineCode(string? value) {
-        if (string.IsNullOrEmpty(value) || value!.Length != MachineCodeHexLength) {
-            return false;
+        var bytes = RandomNumberGenerator.GetBytes(16);
+        var sb = new StringBuilder(bytes.Length * 2);
+        foreach (var b in bytes) {
+            sb.Append(b.ToString("x2"));
         }
 
-        foreach (var c in value) {
-            var ok = c is >= '0' and <= '9' or >= 'a' and <= 'f' or >= 'A' and <= 'F';
-            if (!ok) {
-                return false;
-            }
-        }
-
-        return true;
+        return sb.ToString();
     }
 
     // ---- 全局开关：持久化到 NirvanaConfig ----
@@ -200,21 +164,12 @@ public static class MachineCodeProvider {
     }
 
     private static string Resolve(MachineCodeSpoofMode mode, string? custom) {
-        // ⚠️ 所有分支都必须返回 8 位大写 hex。历史实现的 None 分支返回 Guid("N")(32 位)，
-        //    与网易机器码格式不符（服务端判为无效设备），已改为返回真实机器码（不伪装 = 用真机码）。
-        //    Custom 值也必须校验格式，避免历史遗留的 32/40 位脏值被继续沿用。
         return mode switch {
-            MachineCodeSpoofMode.Custom when IsValidMachineCode(custom) => custom!.ToUpperInvariant(),
+            MachineCodeSpoofMode.Custom when !string.IsNullOrEmpty(custom) => custom!,
             MachineCodeSpoofMode.Random => GenerateRandomDiskStoreInfo(),
             MachineCodeSpoofMode.Custom => GenerateRandomDiskStoreInfo(),
-            _ => FallbackNative()
+            _ => Guid.NewGuid().ToString("N") // 与原 MgbSdk.GenerateSAuth 行为完全一致
         };
-    }
-
-    /// <summary>真机码，采集不到时退随机（两者均为 8 位大写 hex）。</summary>
-    private static string FallbackNative() {
-        var native = ComputeNativeMachineCode();
-        return IsValidMachineCode(native) ? native : GenerateRandomDiskStoreInfo();
     }
 
     // ---- 白端影子端 ↔ 自定义客户端 机器码共享 ----
@@ -227,37 +182,9 @@ public static class MachineCodeProvider {
     /// 若已配置 Custom 固定值（<see cref="CustomValue"/> 非空）则直接复用，否则生成随机固定值。
     /// 返回应作为"白端机器码"使用的字符串。
     /// </summary>
-    /// <summary>上一次 <see cref="GenerateShadowMachineCode"/> 的取值来源，便于日志自证（custom / native / random）。</summary>
-    public static string LastShadowSource { get; private set; } = "none";
-
     public static string GenerateShadowMachineCode() {
-        // 白端机器码必须是白端(网易官方客户端)自己算出来的真实 HWID，不能随机臆造：
-        // 否则 device_code.json / SAuth / session.cookie 中写的值与白端实际上报服务器的机器码对不上，
-        // 占号会话、玩家端复用都会失效。网易机器码 = 系统盘卷序列号的 8 位大写 hex（如 CA336EB0）。
-        //
-        // ⚠️ 这里必须校验 CustomValue 的格式，不能无条件信任：
-        //    LaunchMessage 启动影子端时会把本次机器码写回 CustomValue 做持久化（好让后续 SAuth 复用同一值），
-        //    于是「第一次生成的值」会被永久固化到配置里。历史版本第一次写入的是 32 位随机 GUID
-        //    （如 fcd381eff71c31cc6ce725331cf643fa），导致后来无论怎么修算法，这里都因 custom 非空而直接返回旧脏值，
-        //    表现为「机器码永远是那串随机数」。加上 IsValidMachineCode 校验后，非法长度的历史值会被自动丢弃并用真机码覆盖。
         var custom = CustomValue;
-        var native = ComputeNativeMachineCode();
-        if (IsValidMachineCode(custom)) {
-            _shadowMachineCode = custom.ToUpperInvariant();
-            LastShadowSource = "custom(配置固定值)";
-        } else if (IsValidMachineCode(native)) {
-            if (!string.IsNullOrEmpty(custom)) {
-                // 历史脏值（长度非法）——就地清除，避免下次又被读出来
-                CustomValue = string.Empty;
-            }
-
-            _shadowMachineCode = native;
-            LastShadowSource = "native(卷序列号真机码)";
-        } else {
-            _shadowMachineCode = GenerateRandomDiskStoreInfo();
-            LastShadowSource = "random(硬件采集失败兜底)";
-        }
-
+        _shadowMachineCode = string.IsNullOrEmpty(custom) ? GenerateRandomDiskStoreInfo() : custom;
         return _shadowMachineCode;
     }
 
@@ -268,54 +195,4 @@ public static class MachineCodeProvider {
 
     /// <summary>清除已缓存的白端机器码（如关闭影子端时）。</summary>
     public static void ClearShadowMachineCode() => _shadowMachineCode = null;
-
-    /// <summary>
-    /// 双保险交付②：把机器码/序列号写成 on-disk JSON，供布吉岛客户端读取。
-    /// 路径/文件名经 NirvanaConfig 配置；默认落在游戏工作目录下的 device_code.json。
-    /// 字段对齐 SAuth 的 deviceid/udid/machine_code；serial 取系统盘卷序列号（GetVolumeInformationA 同款值）。
-    /// 返回写入完整路径；未启用/失败返回 null（调用方记日志，不抛异常）。
-    ///
-    /// ⚠️ 路径/字段名是「占位可配置」：MASS 原生运行时(DNGuard 加壳)静态分析拿不到它实际写入的位置，
-    /// 因此这里只产出一份结构正确的 JSON，具体落盘路径需由调用方按布吉岛客户端真实读取位置配置
-    /// （matrix_mc_json_dir / matrix_mc_json_filename）。机器码/序列号本身已正确计算。
-    /// </summary>
-    public static string? WriteShadowDeliveryJson(string? gameWorkDir = null)
-    {
-        try {
-            var enabled = NirvanaConfig.GetValue("matrix_mc_json_enabled", () => true);
-            if (!enabled) {
-                return null;
-            }
-
-            var mc = GetShadowMachineCode() ?? GetActiveMachineCode();
-            if (string.IsNullOrEmpty(mc)) {
-                return null;
-            }
-
-            var dir = NirvanaConfig.GetValue("matrix_mc_json_dir", () => string.Empty);
-            var fileName = NirvanaConfig.GetValue("matrix_mc_json_filename", () => "device_code.json");
-            var includeSerial = NirvanaConfig.GetValue("matrix_mc_json_include_serial", () => true);
-            var baseDir = string.IsNullOrEmpty(gameWorkDir) ? AppContext.BaseDirectory : gameWorkDir!;
-            var targetDir = string.IsNullOrWhiteSpace(dir)
-                ? baseDir
-                : (Path.IsPathRooted(dir) ? dir : Path.Combine(baseDir, dir));
-            Directory.CreateDirectory(targetDir);
-
-            var obj = new Dictionary<string, string> {
-                ["machine_code"] = mc,
-                ["deviceid"] = mc,
-                ["udid"] = mc
-            };
-            if (includeSerial) {
-                obj["serial"] = GetSystemDriveSerial().ToString();
-            }
-
-            var json = JsonSerializer.Serialize(obj, new JsonSerializerOptions { WriteIndented = true });
-            var full = Path.Combine(targetDir, fileName);
-            File.WriteAllText(full, json);
-            return full;
-        } catch {
-            return null;
-        }
-    }
 }

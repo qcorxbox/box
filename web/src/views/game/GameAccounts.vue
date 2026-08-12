@@ -122,7 +122,7 @@
       </div>
     </div>
 
-    <button @click="showCaptcha" class="add-random-btn">随机登录</button>
+    <button @click="randomLoginLocal" class="add-random-btn">随机登录</button>
     <button @click="showAddModal = true" class="add-btn">添加账号</button>
 
     <!-- 错误信息显示 -->
@@ -210,6 +210,21 @@ const showCaptcha = function () {
     return
   }
   captchaObj.showCaptcha();
+};
+
+// 本地账号池：跳过极验，直接取号登录
+const randomLoginLocal = function () {
+  error.value = '正在获取账号...'
+  randomGameAccount({}).then((data) => {
+    if (data.code === 1) {
+      error.value = data.msg || '获取账号成功'
+      location.reload()
+    } else {
+      error.value = data.msg || '获取账号失败，请稍后重试'
+    }
+  }).catch(err => {
+    error.value = err.message || '获取账号失败，请稍后重试'
+  })
 };
 
 const onCaptchaInitialized = (obj) => {

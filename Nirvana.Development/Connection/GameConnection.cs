@@ -16,7 +16,6 @@ using Nirvana.DevPlugin;
 using Nirvana.DevPlugin.Enums;
 using Nirvana.DevPlugin.Events.Event;
 using Nirvana.DevPlugin.Extensions;
-using Nirvana.Common;
 using Org.BouncyCastle.Asn1.X509;
 using Org.BouncyCastle.Crypto;
 using Org.BouncyCastle.X509;
@@ -59,49 +58,6 @@ public class GameConnection : BGameConnection {
     private readonly HashSet<int> _replayDroppedCustom = new();
     // 玩家进服后是否已发送欢迎聊天（避免 EnterPlayFromReplay 被重复调用时重复发送）
     private bool _playerWelcomeSent;
-
-    /// <summary>
-    /// 【直通模式】是否禁用「录制白端会话 → 玩家端接管回放」这条链路。
-    /// 条件：中继模式开启(matrix_relay_mode) 且 matrix_disable_replay_takeover 未被显式关闭。
-    ///
-    /// 直通模式下玩家端的数据来源改为「注入白端的 MinecraftProxy.dll 在 25565 实时下发」，
-    /// 代理侧不再缓存任何帧、也不再做回放拼接——历史上崩玩家端的 transfer / set_entity_data /
-    /// set_player_team 等问题绝大多数源自回放缓存与真实状态错位，直通后从根上消失。
-    /// </summary>
-    private static bool PassthroughOnly {
-        get {
-            try {
-                // 【无影子端模式】整条「录制 → 回放 → 接管」链路直接停用，且不依赖任何注入状态。
-                // 无影子端时压根没有白端会话可录，安全阀（matrix_passthrough_require_injection）
-                // 那套「没注入就回退录制回放」的逻辑也失去意义——回退过去同样没有数据源，
-                // 只会白白吃内存并在玩家进服时走进脆弱的拼接路径。
-                if (NirvanaConfig.GetValue("matrix_no_shadow", () => true)) {
-                    return true;
-                }
-
-                if (!NirvanaConfig.GetValue("matrix_relay_mode", () => true)
-                    || !NirvanaConfig.GetValue("matrix_disable_replay_takeover", () => true)) {
-                    return false;
-                }
-
-                // 关键前置条件：白端必须真的注入成功，直通才有数据源。
-                // 否则掐掉录制回放 = 玩家端两头落空（既无 DLL 直供、也无回放数据），
-                // 表现为「进服一片空白随即被踢回服务器列表」。此时自动回退到旧的回放链路，
-                // 保证「没注入也能玩」；等注入成功后自然切到直通。
-                if (!MatrixRuntimeState.WhiteClientInjected
-                    && NirvanaConfig.GetValue("matrix_passthrough_require_injection", () => true)) {
-                    return false;
-                }
-
-                return true;
-            } catch {
-                return false; // 配置缺失时保持旧行为，避免升级即变更语义
-            }
-        }
-    }
-
-    // 直通模式提示只打一次，避免刷屏
-    private static bool _passthroughNoticeLogged;
 
     public void Prepare() {
         if (_workerGroup != null) {
@@ -201,14 +157,14 @@ public class GameConnection : BGameConnection {
                 // 后写的一方拿到的是已被对方密钥加密过的脏数据。
                 mirrorToWhite.WriteAndFlushAsync(source.Copy());
             }
-            // 统一收口：仅当目标是玩家客户端时，经 ForwardToPlayer 过滤网易自定义包(id>=128)。
-            // 这些包 26.2+VFP 翻译不了，会误当成其它包解码失败并触发 "Too many suspicious packets" 断线。
+            // 仅当目标是玩家客户端时，丢弃网易自定义 clientbound 包（packet id >= 128，VarInt 首字节 >= 0x80）：
+            // 这些包 26.2+VFP 翻译不了，会误当成 animate 之类解码失败并触发 "Too many suspicious packets" 断线。
             // 白端（官方 1.20.6）自己需要它们，上面镜像回白端的那一份照常保留。
-            if (target != null && ReferenceEquals(target, Config.PlayerClientChannel)) {
-                ForwardToPlayer(data as IByteBuffer, target);
-            } else {
-                target?.WriteAndFlushAsync(data);
+            if (target != null && ReferenceEquals(target, Config.PlayerClientChannel)
+                && data is IByteBuffer buf && buf.ReadableBytes > 0 && (buf.GetByte(buf.ReaderIndex) & 0x80) != 0) {
+                return;
             }
+            target?.WriteAndFlushAsync(data);
         });
     }
 
@@ -229,11 +185,44 @@ public class GameConnection : BGameConnection {
                 // 玩家已接管上游后，白端只是个「被镜像喂包的观众」：
                 // 若放它继续上行，服务端会对同一个 KeepAlive 收到两份响应而判协议异常踢线，
                 // 白端的移动/视角/聊天也会和玩家互相打架（同一个角色被两个客户端操控）。
-                HandlePacketReceived(buffer, EnumPacketDirection.ServerBound, _ => { });
+                // 唯一例外是白端 native/mod 通道所需的 ServerboundCustomPayloadPacket。
+                // 它必须继续走已认证的共享上游；其它 PLAY 上行仍由玩家独占。
+                var allowCustomPayload = IsServerboundCustomPayloadPacket(buffer);
+                HandlePacketReceived(buffer, EnumPacketDirection.ServerBound, data => {
+                    if (allowCustomPayload) {
+                        ServerChannel?.WriteAndFlushAsync(data);
+                    }
+                });
                 return;
             }
         }
         HandlePacketReceived(buffer, EnumPacketDirection.ServerBound, data => { ServerChannel?.WriteAndFlushAsync(data); });
+    }
+
+    private bool IsServerboundCustomPayloadPacket(IByteBuffer buffer) {
+        var expectedPacketId = ProtocolVersion switch {
+            EnumProtocolVersion.V1076 => 0x17,
+            EnumProtocolVersion.V108X => 0x17,
+            EnumProtocolVersion.V1122 => 0x09,
+            EnumProtocolVersion.V1165 => 0x0B,
+            EnumProtocolVersion.V1180 => 0x0A,
+            EnumProtocolVersion.V1200 => 0x0D,
+            EnumProtocolVersion.V1206 => 0x12,
+            EnumProtocolVersion.V1210 => 0x12,
+            _ => -1
+        };
+        if (expectedPacketId < 0 || !buffer.IsReadable()) {
+            return false;
+        }
+
+        buffer.MarkReaderIndex();
+        try {
+            return buffer.ReadVarIntFromBuffer() == expectedPacketId;
+        } catch {
+            return false;
+        } finally {
+            buffer.ResetReaderIndex();
+        }
     }
 
     /// <summary>
@@ -268,25 +257,6 @@ public class GameConnection : BGameConnection {
     /// 接管后本连接自己刚建立的那条上游会被关闭——它没经过网易 native 认证，留着也进不去。
     /// </summary>
     public bool TryTakeOverWhiteSession() {
-        // 【直通模式】拒绝录制回放接管：玩家端的数据应由注入白端的 MinecraftProxy.dll 从 25565 直供。
-        // 走到这里说明玩家端连错了端口（连到了 Q盒 自带代理），若放行就会触发
-        // 「回放白端游戏初始数据」那条脆弱链路。这里直接拒绝并把正确端口打进日志。
-        if (PassthroughOnly) {
-            if (!_passthroughNoticeLogged) {
-                _passthroughNoticeLogged = true;
-                var bridge = 25567;
-                try {
-                    bridge = NirvanaConfig.GetValue("matrix_relay_bridge_port", () => 25567);
-                } catch {
-                    // 用默认值
-                }
-                Log.Warning("[直通] 已启用直通模式（不录制、不回放）。检测到玩家客户端连到了 Q盒 代理端口，" +
-                            "此路已禁用；请让玩家端改连 127.0.0.1:{0}（防崩桥，上游为注入白端的 MinecraftProxy.dll 25565）。" +
-                            "如需退回旧录制回放链路，把 matrix_disable_replay_takeover 设为 false", bridge);
-            }
-            return false;
-        }
-
         IChannel? whiteUpstream;
         lock (Config.SessionLock) {
             if (IsWhiteClient || IsPlayerOnWhite) {
@@ -469,8 +439,7 @@ public class GameConnection : BGameConnection {
             Log.Information("[影子端] 配置帧 id 序列：{0}", DescribeFrameIds(frames, 48));
         }
         foreach (var frame in frames) {
-            // 统一收口：配置阶段回放原先未过滤自定义包，会导致匹配局进服即崩。此处一并按白名单过滤。
-            ForwardToPlayerFrame(frame, ClientChannel);
+            ClientChannel?.WriteAndFlushAsync(Unpooled.WrappedBuffer(frame));
         }
 
         // 兜底：录制里若没有 FinishConfiguration（id=3），玩家会一直停在配置阶段，这里补一帧收尾
@@ -498,13 +467,10 @@ public class GameConnection : BGameConnection {
             }
             var customDropped = 0;
             foreach (var frame in frames) {
-                // 统一收口：网易自定义 clientbound 包（packet id >= 128）白端（官方 1.20.6）需要，
-                // 但玩家的 26.2+VFP 无法翻译、会误当其它包解码失败断线。回放给玩家时按白名单过滤放行。
-                int id = ReadFrameId(frame);
-                bool drop = ShouldDropForPlayer(id);
-                RecordPlayerForward(id, drop);
-                if (drop) {
-                    int ch = id >= 128 && frame.Length > 0 ? frame[0] : id;
+                // 网易自定义 clientbound 包（packet id >= 128，即 VarInt 首字节 >= 0x80）白端（官方 1.20.6）需要，
+                // 但玩家的 26.2+VFP 无法翻译、会误当其它包解码失败断线。回放给玩家时跳过，白端自身已有这些数据。
+                if (IsCustomNeteasePlayPacket(frame)) {
+                    int ch = frame.Length > 0 ? frame[0] : -1;
                     _replayDroppedCustom.Add(ch);
                     customDropped++;
                     continue;
@@ -628,11 +594,6 @@ public class GameConnection : BGameConnection {
 
     // 录制白端的会话建立序列。玩家客户端接管时服务端不会重发这些数据，必须由代理原样回放。
     private void CaptureWhiteSessionFrame(IByteBuffer buffer) {
-        // 【直通模式】不录制：玩家端数据由注入白端的 DLL 在 25565 实时直供，缓存这些帧毫无用处，
-        // 反而在长时间挂机时吃掉几百 MB 内存（Play 初始帧缓存上限很大），且触顶后还会打警告刷屏。
-        if (PassthroughOnly) {
-            return;
-        }
         if (IsPlayerOnWhite) {
             return; // 玩家自己的连接不参与录制
         }
@@ -776,106 +737,6 @@ public class GameConnection : BGameConnection {
         return id >= 128;
     }
 
-    // ===== 玩家端自定义包统一过滤（方案A：可配置白名单） =====
-    // 网易自定义 clientbound 包（packet id >= 128）玩家端 26.2+VFP 无法翻译，会误当其它包解码失败断线。
-    // 所有「写向玩家客户端」的出口（实时转发 / Play 回放 / 配置回放）都必须经此收口，杜绝任何路径泄漏。
-    // 默认空白名单 = 全部丢弃（与历史行为一致：房间为空但稳定不崩）；把携带房间/玩家数据的少数 id 加入
-    // nirvanaAccount.json 的 matrix_custom_packet_whitelist（逗号分隔，如 "130,131"）即可放行。
-    private static readonly HashSet<int> CustomWhitelist = new();
-    private static bool _whitelistLoaded;
-    private static readonly object WhitelistLock = new();
-    private static void EnsureWhitelistLoaded() {
-        if (_whitelistLoaded) return;
-        lock (WhitelistLock) {
-            if (_whitelistLoaded) return;
-            try {
-                var raw = NirvanaConfig.GetValue<string>("matrix_custom_packet_whitelist");
-                if (!string.IsNullOrWhiteSpace(raw)) {
-                    foreach (var part in raw.Split(',', StringSplitOptions.RemoveEmptyEntries)) {
-                        if (int.TryParse(part.Trim(), out var id) && id >= 128) CustomWhitelist.Add(id);
-                    }
-                }
-            } catch {
-                // 配置缺失/解析失败时视为空白名单，保持「默认全部丢弃」的稳定行为
-            }
-            _whitelistLoaded = true;
-        }
-    }
-    // 该帧是否应当丢弃（发给玩家端时）：标准包(id<128)一律放行；自定义包(id>=128)仅白名单内放行；
-    // matrix_custom_packet_forward_all=true 或 matrix_relay_mode=true 时全量放行（中继模式 + 原生玩家端）。
-    private static bool ShouldDropForPlayer(int id) {
-        if (NirvanaConfig.GetValue("matrix_custom_packet_forward_all", () => false)
-            || NirvanaConfig.GetValue("matrix_relay_mode", () => true)) {
-            return false; // 全量转发：中继模式下原生玩家端能解码自定义包，不再丢弃任何包
-        }
-        if (id < 128) return false;
-        EnsureWhitelistLoaded();
-        return !CustomWhitelist.Contains(id);
-    }
-    // 从 IByteBuffer 当前读指针处解析 VarInt packet id（不移动读指针）
-    private static int ReadVarIntId(IByteBuffer buf) {
-        var idx = buf.ReaderIndex;
-        var end = buf.WriterIndex;
-        int value = 0, shift = 0;
-        for (int i = 0; i < 5 && idx + i < end; i++) {
-            int b = buf.GetByte(idx + i);
-            value |= (b & 0x7F) << shift;
-            if ((b & 0x80) == 0) break;
-            shift += 7;
-        }
-        return value;
-    }
-
-    // ===== 玩家端下行诊断：捕获泄漏的自定义包 id / 统计转发频次，供定位白名单 =====
-    private static readonly Dictionary<int, int> PlayerFwdHist = new();
-    private static readonly HashSet<int> PlayerDroppedCustom = new();
-    private static long _playerPacketCount;
-    private static readonly object PlayerDiagLock = new();
-    private static void RecordPlayerForward(int id, bool dropped) {
-        lock (PlayerDiagLock) {
-            if (dropped) PlayerDroppedCustom.Add(id);
-            else {
-                PlayerFwdHist.TryGetValue(id, out var c);
-                PlayerFwdHist[id] = c + 1;
-            }
-            _playerPacketCount++;
-            if (_playerPacketCount % 2000 == 0) DumpPlayerDiag();
-        }
-    }
-    private static void DumpPlayerDiag() {
-        List<KeyValuePair<int, int>> hist;
-        List<int> dropped;
-        lock (PlayerDiagLock) {
-            hist = new List<KeyValuePair<int, int>>(PlayerFwdHist);
-            dropped = new List<int>(PlayerDroppedCustom);
-        }
-        hist.Sort((a, b) => b.Value.CompareTo(a.Value));
-        var sb = new StringBuilder();
-        for (int i = 0; i < Math.Min(hist.Count, 25); i++)
-            sb.Append(" id=").Append(hist[i].Key).Append(":").Append(hist[i].Value);
-        dropped.Sort();
-        Log.Information("[影子端][玩家下行诊断] 转发 packet id 频次 Top25:{0} | 被丢弃自定义包id集合:{1}",
-            sb.ToString(), string.Join(",", dropped));
-    }
-    // 统一收口：写向玩家客户端的单帧（IByteBuffer，来自实时转发）。自定义包按白名单过滤。
-    private static void ForwardToPlayer(IByteBuffer data, IChannel? player) {
-        if (player == null || data is not IByteBuffer buf || buf.ReadableBytes == 0) return;
-        int id = ReadVarIntId(buf);
-        bool drop = ShouldDropForPlayer(id);
-        RecordPlayerForward(id, drop);
-        if (drop) return;
-        player.WriteAndFlushAsync(data);
-    }
-    // 统一收口：写向玩家客户端的整帧（byte[]，来自回放）。自定义包按白名单过滤。
-    private static void ForwardToPlayerFrame(byte[] frame, IChannel? player) {
-        if (player == null || frame.Length == 0) return;
-        int id = ReadFrameId(frame);
-        bool drop = ShouldDropForPlayer(id);
-        RecordPlayerForward(id, drop);
-        if (drop) return;
-        player.WriteAndFlushAsync(Unpooled.WrappedBuffer(frame));
-    }
-
     // 把回放帧列表压成 "id×重复次数" 的紧凑串写进日志。排查时一眼就能看出
     // JoinGame(0x2B) 在不在、有没有把配置阶段的包混进 Play 列表，而不必去抓包。
     private static string DescribeFrameIds(IReadOnlyList<byte[]> frames, int limit) {
@@ -958,11 +819,8 @@ public class GameConnection : BGameConnection {
                 buffer.Clear();
                 buffer.WriteVarInt(id);
                 iPacket.WriteToBuffer(buffer);
-                // 关键：重新序列化后必须保持 readerIndex = 0。
-                // 下游 MessageSerializer21Bit 按 (writerIndex - readerIndex) 计算长度并从 readerIndex 拷贝字节，
-                // 若 readerIndex 被推进到包体首字节（旧代码末尾有个 ReadVarIntFromBuffer 把它推到 1），
-                // 首字节的 packet id 会被丢掉，玩家端按错位边界解码 → 后续任意包（如 animate）报
-                // IndexOutOfBounds 崩溃。Clear() 后 readerIndex 本就是 0，切勿再 ReadVarIntFromBuffer 推进它。
+                buffer.MarkReaderIndex();
+                buffer.ReadVarIntFromBuffer();
             } catch (Exception exception) {
                 Log.Error(exception, "Cannot write packet to buffer, direction: {0}, Id: {1}, ProtocolVersion: {2}", direction, id, ProtocolVersion);
                 throw;

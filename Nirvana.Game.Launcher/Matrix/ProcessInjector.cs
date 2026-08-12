@@ -9,6 +9,7 @@ using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using Nirvana.Common;
 using Nirvana.Common.Utils;
 using Serilog;
@@ -27,79 +28,18 @@ public static class ProcessInjector {
     private const uint PROCESS_ALL_ACCESS = 0x001F0FFF;
     private const uint MEM_COMMIT = 0x1000;
     private const uint MEM_RESERVE = 0x2000;
+    private const uint MEM_RELEASE = 0x8000;
     private const uint PAGE_READWRITE = 0x04;
-    private const uint PAGE_EXECUTE_READWRITE = 0x40; // 反射式注入需要可执行内存
-
-    // --- 提权（对齐 SakuraTools Inject.c：注入前 AdjustTokenPrivileges(SE_DEBUG_NAME)）---
-    [DllImport("kernel32.dll")]
-    private static extern IntPtr GetCurrentProcess();
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern bool OpenProcessToken(IntPtr hProcess, uint dwAccess, out IntPtr hToken);
-
-    [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Auto)]
-    private static extern bool LookupPrivilegeValue(string lpSystemName, string lpName, out LUID lpLuid);
-
-    [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern bool AdjustTokenPrivileges(IntPtr hToken, bool disableAllPrivileges,
-        ref TOKEN_PRIVILEGES newState, uint dwBufferLength, IntPtr lpPreviousState, IntPtr lpReturnLength);
-
-    private const uint TOKEN_ADJUST_PRIVILEGES = 0x0020;
-    private const uint TOKEN_QUERY = 0x0008;
-    private const uint SE_PRIVILEGE_ENABLED = 0x00000002;
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct LUID {
-        public uint LowPart;
-        public int HighPart;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct TOKEN_PRIVILEGES {
-        public uint PrivilegeCount;
-        public LUID Luid;
-        public uint Attributes;
-    }
-
-    /// <summary>
-    /// 提升当前进程调试权限（SeDebugPrivilege），使远线程注入能 OpenProcess 高权限/受保护的目标进程
-    /// （如以管理员启动的游戏 Java 进程）。对齐 SakuraTools 的做法。
-    /// 失败仅记录警告，不阻断后续注入（某些环境下默认已有权限）。
-    /// </summary>
-    private static void EnableDebugPrivilege() {
-        try {
-            if (!OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, out var hToken)) {
-                Log.Warning("[注入] 提权失败：OpenProcessToken 错误码={0}", Marshal.GetLastWin32Error());
-                return;
-            }
-            try {
-                if (LookupPrivilegeValue(null, "SeDebugPrivilege", out var luid)) {
-                    var tp = new TOKEN_PRIVILEGES {
-                        PrivilegeCount = 1,
-                        Luid = luid,
-                        Attributes = SE_PRIVILEGE_ENABLED
-                    };
-                    if (!AdjustTokenPrivileges(hToken, false, ref tp, 0, IntPtr.Zero, IntPtr.Zero)) {
-                        Log.Warning("[注入] 提权失败：AdjustTokenPrivileges 错误码={0}", Marshal.GetLastWin32Error());
-                    } else {
-                        Log.Information("[注入] 已启用 SeDebugPrivilege（调试权限），可注入高权限目标进程");
-                    }
-                } else {
-                    Log.Warning("[注入] 提权失败：LookupPrivilegeValue(SeDebugPrivilege) 错误码={0}", Marshal.GetLastWin32Error());
-                }
-            } finally {
-                CloseHandle(hToken);
-            }
-        } catch (Exception ex) {
-            Log.Warning("[注入] 提权异常（已忽略，继续注入）：{0}", ex.Message);
-        }
-    }
+    private const uint WAIT_TIMEOUT = 0x102;
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint dwAccess, bool bInheritHandle, int dwProcessId);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr VirtualAllocEx(IntPtr hProcess, IntPtr lpAddress, uint dwSize, uint flAllocationType, uint flProtect);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool VirtualFreeEx(IntPtr hProcess, IntPtr lpAddress, uint dwSize, uint dwFreeType);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool WriteProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, byte[] lpBuffer, uint nSize, out int lpNumberOfBytesWritten);
@@ -117,10 +57,11 @@ public static class ProcessInjector {
     private static extern uint WaitForSingleObject(IntPtr hHandle, uint dwMilliseconds);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool CloseHandle(IntPtr hObject);
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetExitCodeThread(IntPtr hThread, out uint lpExitCode);
 
     [DllImport("kernel32.dll", SetLastError = true)]
-    private static extern bool GetExitCodeThread(IntPtr hThread, out int lpExitCode);
+    private static extern bool CloseHandle(IntPtr hObject);
 
     /// <summary>待检测的盒子进程名（去 .exe 后缀匹配）。可在 NirvanaConfig 的 matrix_box_process_names 覆盖。</summary>
     public static string[] BoxProcessNames {
@@ -159,38 +100,21 @@ public static class ProcessInjector {
         var lastReport = 0L;
 
         while (sw.ElapsedMilliseconds < timeoutMs) {
-            // 退出检测：HasExited/ExitCode 在「非本对象 Start 的进程（GetProcessById 附加的）」上可能抛
-            // InvalidOperationException（"Process was not started by this object"）。包一层 try，避免把
-            // 「进程还活着但属性不可读」误判成异常而提前放弃等待。
-            var exited = false;
             try {
-                exited = process.HasExited;
-            } catch {
-                exited = false;
-            }
-
-            if (exited) {
-                var exitCode = -1;
-                try {
-                    exitCode = process.ExitCode;
-                } catch {
-                    exitCode = -1;
+                if (process.HasExited) {
+                    Log.Error("[影子端] 游戏进程 PID={0} 在窗口出现前已退出（退出码 {1}）", pid, process.ExitCode);
+                    return false;
                 }
-                Log.Error("[影子端] 游戏进程 PID={0} 在窗口出现前已退出（退出码 {1}）", pid, exitCode);
-                return false;
-            }
 
-            // 用 EnumWindows 按 PID 枚举可见窗口（网易官方客户端主窗口有标题），比 Process.MainWindowHandle
-            // 更可靠，且不会在 attach 进程上抛 "Process was not started by this object"。任一枚举偶发异常都
-            // 只告警并继续轮询，绝不提前 return false（否则会误触发上层重拉，导致白端被拉两次）。
-            try {
-                if (WhiteClientInjector.HasVisibleWindowForPid(pid)) {
-                    Log.Information("[影子端] 游戏窗口已出现（PID={0}，耗时 {1:F1} 秒）",
-                        pid, sw.Elapsed.TotalSeconds);
+                process.Refresh();
+                if (process.MainWindowHandle != IntPtr.Zero) {
+                    Log.Information("[影子端] 游戏窗口已出现（PID={0}，句柄=0x{1:X}，耗时 {2:F1} 秒）",
+                        pid, process.MainWindowHandle.ToInt64(), sw.Elapsed.TotalSeconds);
                     return true;
                 }
             } catch (Exception ex) {
-                Log.Warning("[影子端] 枚举窗口异常（PID={0}），继续等待：{1}", pid, ex.Message);
+                Log.Warning("[影子端] 等待窗口时读取进程状态异常：{0}", ex.Message);
+                return false;
             }
 
             // 每 10 秒播报一次进度，避免用户以为卡死
@@ -253,33 +177,12 @@ public static class ProcessInjector {
         }
     }
 
-    /// <summary>提权只需做一次，避免每次注入都刷日志。</summary>
-    private static bool _debugPrivilegeTried;
-
-    /// <summary>
-    /// 将 DLL 注入到指定 PID。
-    /// 注入策略（对齐 SakuraTools 的 injector/cli.c + LoadLibraryR.c）：
-    ///   - 若 DLL 导出 <c>ReflectiveLoader</c>（如 MinecraftProxy.dll），则采用<b>反射式注入</b>——
-    ///     把整个 DLL 以 PAGE_EXECUTE_READWRITE 拷进目标进程，再用 CreateRemoteThread 直接跑它的
-    ///     ReflectiveLoader，由 DLL 自己完成 PE 映射并调用真正的入口逻辑（起 25565 代理）。
-    ///     这类 DLL 的 DllMain 通常是空壳，用普通 LoadLibraryW 注入只会触发空壳、DLL 不干活
-    ///     （表现就是「注入没用」）。反射式注入才是原作者 SakuraTools 的标准做法。
-    ///   - 若 DLL 没有 ReflectiveLoader 导出（如普通 Hook DLL），则回退到经典 LoadLibraryW 远线程注入。
-    /// 成败仍以「目标是否监听 25565」判定，而非聊天栏（第三方 DLL 不实现 Q盒 管道）。
-    /// </summary>
+    /// <summary>将 DLL 注入到指定 PID（LoadLibraryW 远线程注入）。成功发出注入请求返回 true。</summary>
     public static bool InjectDll(int pid, string dllPath) {
-        Log.Information("[注入] 准备向进程 PID={0} 注入 DLL：{1}", pid, dllPath);
+        Log.Information("[注入] 准备向进程 PID={0} 注入 Hook DLL：{1}", pid, dllPath);
         if (!File.Exists(dllPath)) {
-            Log.Error("[注入] DLL 不存在，无法注入：{0}", dllPath);
+            Log.Error("[注入] Hook DLL 不存在，无法注入：{0}", dllPath);
             throw new FileNotFoundException("Native 协议 Hook DLL 不存在", dllPath);
-        }
-
-        // 对齐 SakuraTools Inject.c：OpenProcess 之前先拿 SeDebugPrivilege。
-        // 缺这一步时，对「以管理员启动 / 受保护」的 Java 进程 OpenProcess 会返回 0（错误码 5 拒绝访问），
-        // 表现就是「注入了个寂寞」——日志只有一行 OpenProcess 失败，游戏侧毫无反应。
-        if (!_debugPrivilegeTried) {
-            _debugPrivilegeTried = true;
-            EnableDebugPrivilege();
         }
 
         var hProcess = OpenProcess(PROCESS_ALL_ACCESS, false, pid);
@@ -289,196 +192,60 @@ public static class ProcessInjector {
             return false;
         }
 
+        IntPtr alloc = IntPtr.Zero;
         try {
-            var dllBytes = File.ReadAllBytes(dllPath);
-            var reflectOffset = FindReflectiveLoaderFileOffset(dllBytes);
-            bool ok;
-            if (reflectOffset >= 0) {
-                Log.Information("[注入] PID={0} 的 DLL 含 ReflectiveLoader 导出 → 采用反射式注入（与 SakuraTools 一致）", pid);
-                ok = InjectReflective(hProcess, dllBytes, reflectOffset);
-            } else {
-                Log.Information("[注入] PID={0} 的 DLL 无 ReflectiveLoader → 回退 LoadLibraryW 注入", pid);
-                ok = InjectLoadLibrary(hProcess, dllPath);
+            var pathBytes = Encoding.Unicode.GetBytes(dllPath + "\0");
+            alloc = VirtualAllocEx(hProcess, IntPtr.Zero, (uint)pathBytes.Length, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            if (alloc == IntPtr.Zero) {
+                var err = Marshal.GetLastWin32Error();
+                Log.Error("[注入] VirtualAllocEx 失败（PID={0}，Win32错误码={1}）", pid, err);
+                return false;
             }
 
-            Log.Information("[注入] PID={0} 注入请求已发出（反射式={1}）", pid, reflectOffset >= 0);
-            return ok;
-        } catch (Exception ex) {
-            Log.Error("[注入] 注入异常（PID={0}）：{1}", pid, ex.Message);
-            return false;
+            if (!WriteProcessMemory(hProcess, alloc, pathBytes, (uint)pathBytes.Length, out _)) {
+                var err = Marshal.GetLastWin32Error();
+                Log.Error("[注入] WriteProcessMemory 失败（PID={0}，Win32错误码={1}）", pid, err);
+                return false;
+            }
+
+            var hKernel = GetModuleHandle("kernel32.dll");
+            var loadLib = GetProcAddress(hKernel, "LoadLibraryW");
+            if (loadLib == IntPtr.Zero) {
+                var err = Marshal.GetLastWin32Error();
+                Log.Error("[注入] GetProcAddress(LoadLibraryW) 失败（Win32错误码={0}）", err);
+                return false;
+            }
+
+            var thread = CreateRemoteThread(hProcess, IntPtr.Zero, 0, loadLib, alloc, 0, out _);
+            if (thread == IntPtr.Zero) {
+                var err = Marshal.GetLastWin32Error();
+                Log.Error("[注入] CreateRemoteThread 失败（PID={0}，Win32错误码={1}）", pid, err);
+                return false;
+            }
+
+            var wait = WaitForSingleObject(thread, 5000);
+            var loadResult = 0u;
+            var exitCodeRead = GetExitCodeThread(thread, out loadResult);
+            CloseHandle(thread);
+            if (wait == WAIT_TIMEOUT) {
+                Log.Error("[注入] LoadLibraryW 远线程超时（PID={0}）", pid);
+                return false;
+            }
+
+            if (!exitCodeRead || loadResult == 0) {
+                var err = Marshal.GetLastWin32Error();
+                Log.Error("[注入] LoadLibraryW 在目标进程中返回失败（PID={0}，线程返回=0x{1:X}，Win32错误码={2}）",
+                    pid, loadResult, err);
+                return false;
+            }
+
+            Log.Information("[注入] LoadLibraryW 已加载到 PID={0}（模块句柄=0x{1:X}）", pid, loadResult);
+            return true;
         } finally {
+            if (alloc != IntPtr.Zero) {
+                VirtualFreeEx(hProcess, alloc, 0, MEM_RELEASE);
+            }
             CloseHandle(hProcess);
-        }
-    }
-
-    /// <summary>经典 LoadLibraryW 远线程注入（反射式 DLL 不可用时的回退路径）。</summary>
-    private static bool InjectLoadLibrary(IntPtr hProcess, string dllPath) {
-        var pathBytes = Encoding.Unicode.GetBytes(dllPath + "\0");
-        var alloc = VirtualAllocEx(hProcess, IntPtr.Zero, (uint)pathBytes.Length, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-        if (alloc == IntPtr.Zero) {
-            Log.Error("[注入] VirtualAllocEx 失败（Win32错误码={0}）", Marshal.GetLastWin32Error());
-            return false;
-        }
-
-        if (!WriteProcessMemory(hProcess, alloc, pathBytes, (uint)pathBytes.Length, out _)) {
-            Log.Error("[注入] WriteProcessMemory 失败（Win32错误码={0}）", Marshal.GetLastWin32Error());
-            return false;
-        }
-
-        var hKernel = GetModuleHandle("kernel32.dll");
-        var loadLib = GetProcAddress(hKernel, "LoadLibraryW");
-        if (loadLib == IntPtr.Zero) {
-            Log.Error("[注入] GetProcAddress(LoadLibraryW) 失败（Win32错误码={0}）", Marshal.GetLastWin32Error());
-            return false;
-        }
-
-        var thread = CreateRemoteThread(hProcess, IntPtr.Zero, 0, loadLib, alloc, 0, out _);
-        if (thread == IntPtr.Zero) {
-            Log.Error("[注入] CreateRemoteThread 失败（Win32错误码={0}）", Marshal.GetLastWin32Error());
-            return false;
-        }
-
-        WaitForSingleObject(thread, 5000);
-        CloseHandle(thread);
-        return true;
-    }
-
-    /// <summary>
-    /// 反射式 DLL 注入（对齐 SakuraTools LoadLibraryR.c 的 LoadRemoteLibraryR）：
-    /// 把 DLL 原始字节以 PAGE_EXECUTE_READWRITE 拷进目标，再用 CreateRemoteThread 直接执行其
-    /// ReflectiveLoader 导出（偏移 = ReflectiveLoader 函数 RVA 转换后的文件偏移）。DLL 内部会自行
-    /// 完成节映射、重定位、导入解析并调用真正的入口逻辑（起代理）。
-    /// </summary>
-    private static bool InjectReflective(IntPtr hProcess, byte[] dllBytes, int reflectFileOffset) {
-        var alloc = VirtualAllocEx(hProcess, IntPtr.Zero, (uint)dllBytes.Length, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-        if (alloc == IntPtr.Zero) {
-            Log.Error("[注入] 反射式：VirtualAllocEx(PAGE_EXECUTE_READWRITE) 失败（Win32错误码={0}）", Marshal.GetLastWin32Error());
-            return false;
-        }
-
-        if (!WriteProcessMemory(hProcess, alloc, dllBytes, (uint)dllBytes.Length, out _)) {
-            Log.Error("[注入] 反射式：WriteProcessMemory 失败（Win32错误码={0}）", Marshal.GetLastWin32Error());
-            return false;
-        }
-
-        var start = IntPtr.Add(alloc, reflectFileOffset);
-        // 栈 1MB（对齐 SakuraTools 的 1024*1024），lpParameter=NULL（ReflectiveLoader 用返回地址自定位基址）
-        var thread = CreateRemoteThread(hProcess, IntPtr.Zero, 0x100000, start, IntPtr.Zero, 0, out _);
-        if (thread == IntPtr.Zero) {
-            Log.Error("[注入] 反射式：CreateRemoteThread 失败（Win32错误码={0}）", Marshal.GetLastWin32Error());
-            return false;
-        }
-
-        // 等待注入线程完成（DllMain 跑完）。SakuraTools 用 INFINITE；这里用有限超时避免 Q盒 后台线程被永久阻塞。
-        WaitForSingleObject(thread, 30000);
-        CloseHandle(thread);
-        return true;
-    }
-
-    /// <summary>
-    /// 在 DLL 字节中定位 <c>ReflectiveLoader</c> 导出的<b>文件偏移</b>（非 RVA）。
-    /// 对齐 SakuraTools LoadLibraryR.c 的 GetReflectiveLoaderOffset：遍历导出表名字，命中后取
-    /// 函数 RVA 再经 Rva2Offset 转成文件偏移，直接加回原始字节基址即为 ReflectiveLoader 入口。
-    /// 找不到返回 -1（表示不是反射式 DLL，应回退 LoadLibraryW）。
-    /// </summary>
-    private static int FindReflectiveLoaderFileOffset(byte[] dll) {
-        try {
-            if (dll.Length < 0x40) {
-                return -1;
-            }
-            var eLfanew = BitConverter.ToInt32(dll, 0x3C);
-            if (eLfanew < 0 || eLfanew + 4 > dll.Length) {
-                return -1;
-            }
-            if (dll[eLfanew] != (byte)'P' || dll[eLfanew + 1] != (byte)'E') {
-                return -1;
-            }
-            var coff = eLfanew + 4;
-            var optOff = coff + 20;
-            if (optOff + 2 > dll.Length) {
-                return -1;
-            }
-            var magic = BitConverter.ToUInt16(dll, optOff);
-            int exportRva;
-            if (magic == 0x20B) {
-                exportRva = BitConverter.ToInt32(dll, optOff + 112);
-            } else if (magic == 0x10B) {
-                exportRva = BitConverter.ToInt32(dll, optOff + 96);
-            } else {
-                return -1;
-            }
-            if (exportRva == 0) {
-                return -1;
-            }
-
-            var numSec = BitConverter.ToUInt16(dll, coff + 2);
-            var optSize = BitConverter.ToUInt16(dll, coff + 16);
-            var shOff = coff + 20 + optSize;
-
-            int Rva2Off(int rva) {
-                for (var i = 0; i < numSec; i++) {
-                    var so = shOff + i * 40;
-                    if (so + 20 > dll.Length) {
-                        return -1;
-                    }
-                    var vsize = BitConverter.ToInt32(dll, so + 8);
-                    var vrva = BitConverter.ToInt32(dll, so + 12);
-                    var raw = BitConverter.ToInt32(dll, so + 20);
-                    if (rva >= vrva && rva < vrva + vsize) {
-                        return raw + (rva - vrva);
-                    }
-                }
-                return -1;
-            }
-
-            var edOff = Rva2Off(exportRva);
-            if (edOff < 0 || edOff + 40 > dll.Length) {
-                return -1;
-            }
-            var numFunc = BitConverter.ToInt32(dll, edOff + 20);
-            var funcRva = BitConverter.ToInt32(dll, edOff + 28);
-            var nameRva = BitConverter.ToInt32(dll, edOff + 32);
-            var ordRva = BitConverter.ToInt32(dll, edOff + 36);
-
-            var foFunc = Rva2Off(funcRva);
-            var foName = Rva2Off(nameRva);
-            var foOrd = Rva2Off(ordRva);
-            if (foFunc < 0 || foName < 0 || foOrd < 0) {
-                return -1;
-            }
-
-            for (var i = 0; i < numFunc; i++) {
-                if (foName + i * 4 + 4 > dll.Length) {
-                    break;
-                }
-                var nr = BitConverter.ToInt32(dll, foName + i * 4);
-                if (nr == 0) {
-                    continue;
-                }
-                var no = Rva2Off(nr);
-                if (no < 0) {
-                    continue;
-                }
-                var end = no;
-                while (end < dll.Length && dll[end] != 0) {
-                    end++;
-                }
-                var name = Encoding.ASCII.GetString(dll, no, Math.Max(0, end - no));
-                if (name == "ReflectiveLoader") {
-                    if (foOrd + i * 2 + 2 > dll.Length) {
-                        return -1;
-                    }
-                    var ord = BitConverter.ToUInt16(dll, foOrd + i * 2);
-                    if (foFunc + ord * 4 + 4 > dll.Length) {
-                        return -1;
-                    }
-                    var funcRvaVal = BitConverter.ToInt32(dll, foFunc + ord * 4);
-                    return Rva2Off(funcRvaVal);
-                }
-            }
-            return -1;
-        } catch {
-            return -1;
         }
     }
 
@@ -551,6 +318,227 @@ public static class ProcessInjector {
             Log.Error("[注入] 向白端 PID={0} 注入失败（详见上述错误）", whiteClientPid);
         }
         return ok;
+    }
+
+    /// <summary>
+    /// Resolve the JVM proxy DLL without requiring a path in the UI. The legacy
+    /// matrix_hook_dll_path is still used by the old manual Hook APIs, but the
+    /// automatic A/JVM path must never select an unrelated QBoxHook DLL.
+    /// </summary>
+    public static string? ResolveNativeProtocolDll() {
+        string configured;
+        try {
+            configured = NirvanaConfig.GetValue("matrix_hook_dll_path", () => string.Empty);
+        } catch {
+            configured = string.Empty;
+        }
+
+        var baseDir = AppContext.BaseDirectory;
+        var cwd = Directory.GetCurrentDirectory();
+        var candidates = new List<string> {
+            // The supplied SakuraTools build is the canonical JVM proxy for A.
+            // Keep this path portable across Windows accounts while retaining
+            // the exact Downloads\sakuratools layout used by the project.
+            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+                         "Downloads", "sakuratools", "MinecraftProxy.dll"),
+            Path.Combine(baseDir, "MinecraftProxy_msvc.dll"),
+            Path.Combine(baseDir, "MinecraftProxy.dll"),
+            Path.Combine(baseDir, "resources", "MinecraftProxy_msvc.dll"),
+            Path.Combine(baseDir, "resources", "MinecraftProxy.dll"),
+            Path.Combine(baseDir, "MatrixNative", "MinecraftProxy_msvc.dll"),
+            Path.Combine(baseDir, "MatrixNative", "MinecraftProxy.dll"),
+            Path.Combine(baseDir, "MatrixNative", "JvmProxyNative", "MinecraftProxy_msvc.dll"),
+            Path.Combine(baseDir, "MatrixNative", "JvmProxyNative", "MinecraftProxy.dll"),
+            Path.Combine(baseDir, "MatrixNative", "JvmProxyNative", "build", "Release", "MinecraftProxy_msvc.dll"),
+            Path.Combine(cwd, "MatrixNative", "MinecraftProxy_msvc.dll"),
+            Path.Combine(cwd, "MatrixNative", "MinecraftProxy.dll"),
+            Path.Combine(cwd, "MatrixNative", "JvmProxyNative", "MinecraftProxy_msvc.dll"),
+            Path.Combine(cwd, "MatrixNative", "JvmProxyNative", "MinecraftProxy.dll"),
+            Path.Combine(cwd, "MatrixNative", "JvmProxyNative", "build", "Release", "MinecraftProxy_msvc.dll")
+        };
+
+        // A configured path is accepted only when its filename identifies a JVM
+        // proxy. Keep it as a fallback so the supplied SakuraTools DLL above is
+        // the deterministic A target whenever it is present. Existing QBoxHook
+        // configuration remains valid for the old manual target APIs without
+        // entering this JVM path.
+        if (IsJvmProxyDllName(configured)) {
+            candidates.Add(configured);
+        }
+
+        // Development runs normally start from Fantnel/bin/... while the
+        // native build drops its output under the repository's MatrixNative.
+        // Walk only the executable directory's parents; do not scan the disk.
+        for (var dir = new DirectoryInfo(baseDir); dir != null; dir = dir.Parent) {
+            candidates.Add(Path.Combine(dir.FullName, "MatrixNative", "MinecraftProxy_msvc.dll"));
+            candidates.Add(Path.Combine(dir.FullName, "MatrixNative", "MinecraftProxy.dll"));
+            candidates.Add(Path.Combine(dir.FullName, "MatrixNative", "JvmProxyNative", "build", "Release", "MinecraftProxy_msvc.dll"));
+        }
+
+        foreach (var candidate in candidates.Distinct(StringComparer.OrdinalIgnoreCase)) {
+            if (string.IsNullOrWhiteSpace(candidate)) {
+                continue;
+            }
+
+            try {
+                var full = Path.GetFullPath(candidate);
+                if (File.Exists(full)) {
+                    return full;
+                }
+            } catch {
+                // Ignore malformed optional candidates and continue searching.
+            }
+        }
+
+        return null;
+    }
+
+    private static bool IsJvmProxyDllName(string? path) {
+        if (string.IsNullOrWhiteSpace(path)) {
+            return false;
+        }
+
+        var name = Path.GetFileNameWithoutExtension(path);
+        return name.Contains("MinecraftProxy", StringComparison.OrdinalIgnoreCase)
+               || name.Contains("GarlicProxy", StringComparison.OrdinalIgnoreCase)
+               || name.Contains("JvmProxy", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// Whether a JVM BServer DLL is available. The flag is intentionally
+    /// separate from matrix_inject_enabled so the normal DotNetty proxy can
+    /// keep using 25565 when no JVM proxy has been built.
+    /// </summary>
+    public static bool IsJvmBServerAvailable() {
+        try {
+            if (!NirvanaConfig.GetValue("matrix_jvm_bserver_enabled", () => true)) {
+                return false;
+            }
+        } catch {
+            return false;
+        }
+
+        var dll = ResolveNativeProtocolDll();
+        if (dll == null) {
+            return false;
+        }
+
+        // Do not move the normal DotNetty listener merely because a user has
+        // configured an unrelated QBoxHook.dll. The JVM relay targets use the
+        // conventional names below; a custom build can be named accordingly.
+        return IsJvmProxyDllName(dll);
+    }
+
+    /// <summary>
+    /// Automatic post-launch path for A. It waits for the Java runtime to load,
+    /// injects the configured/bundled JVM proxy, and verifies that the module is
+    /// present before reporting success. The native DLL then performs its own
+    /// JVMTI/ClassLoader polling and installs the Netty relay/BServer.
+    /// </summary>
+    public static bool InjectJvmProxyAfterLaunch(int javaPid, int timeoutMs = 45000) {
+        if (javaPid <= 0) {
+            Log.Warning("[注入] A 端 PID 无效（{0}），跳过 JVM 注入", javaPid);
+            return false;
+        }
+
+        if (!NirvanaConfig.GetValue("matrix_inject_enabled", () => true)) {
+            Log.Information("[注入] matrix_inject_enabled=false，按配置跳过 A 端 JVM 注入");
+            return false;
+        }
+
+        if (!NirvanaConfig.GetValue("matrix_jvm_bserver_enabled", () => true)) {
+            Log.Information("[注入] matrix_jvm_bserver_enabled=false，跳过 A 端 JVM proxy 注入");
+            return false;
+        }
+
+        var dll = ResolveNativeProtocolDll();
+        if (dll == null) {
+            Log.Error("[注入] 未找到 MinecraftProxy_msvc.dll；请先运行 MatrixNative/JvmProxyNative/build.bat，或配置 matrix_hook_dll_path");
+            return false;
+        }
+
+        if (IsModuleLoaded(javaPid, dll)) {
+            Log.Information("[注入] A 端 PID={0} 已加载 JVM 代理：{1}", javaPid, dll);
+            return true;
+        }
+
+        var runtimeReady = WaitForJvmRuntime(javaPid, timeoutMs);
+        if (!runtimeReady) {
+            Log.Warning("[注入] A 端 PID={0} 未在 {1}s 内观察到 jvm.dll，仍尝试一次 LoadLibraryW（native DLL 会继续等待 JVM）",
+                javaPid, timeoutMs / 1000);
+        }
+
+        const int maxAttempts = 3;
+        for (var attempt = 1; attempt <= maxAttempts; attempt++) {
+            if (IsModuleLoaded(javaPid, dll)) {
+                return true;
+            }
+
+            Log.Information("[注入] A 端 JVM 注入尝试 {0}/{1}（PID={2}）", attempt, maxAttempts, javaPid);
+            if (InjectDll(javaPid, dll)) {
+                var verifyUntil = DateTime.UtcNow.AddSeconds(5);
+                while (DateTime.UtcNow < verifyUntil) {
+                    if (IsModuleLoaded(javaPid, dll)) {
+                        Log.Information("[注入] A 端 JVM 代理已加载，等待 native JVMTI/Netty 初始化");
+                        return true;
+                    }
+
+                    Thread.Sleep(250);
+                }
+
+                // LoadLibraryW succeeded but the module list can be delayed by
+                // a protected JVM; one retry is safer than declaring failure.
+                Log.Warning("[注入] LoadLibraryW 已返回成功，但暂未在模块列表中看到代理 DLL");
+            }
+
+            if (attempt < maxAttempts) {
+                Thread.Sleep(1000);
+            }
+        }
+
+        Log.Error("[注入] A 端 JVM 代理注入失败（PID={0}）", javaPid);
+        return false;
+    }
+
+    private static bool WaitForJvmRuntime(int pid, int timeoutMs) {
+        var deadline = DateTime.UtcNow.AddMilliseconds(Math.Max(1000, timeoutMs));
+        while (DateTime.UtcNow < deadline) {
+            try {
+                using var process = Process.GetProcessById(pid);
+                if (process.HasExited) {
+                    return false;
+                }
+
+                process.Refresh();
+                if (process.Modules.Cast<ProcessModule>().Any(module =>
+                        string.Equals(module.ModuleName, "jvm.dll", StringComparison.OrdinalIgnoreCase))) {
+                    Log.Information("[注入] 已检测到 A 端 JVM 模块（PID={0}）", pid);
+                    return true;
+                }
+            } catch {
+                // The module snapshot can race JVM startup or be denied; retry.
+            }
+
+            Thread.Sleep(250);
+        }
+
+        return false;
+    }
+
+    private static bool IsModuleLoaded(int pid, string dllPath) {
+        var moduleName = Path.GetFileName(dllPath);
+        if (string.IsNullOrWhiteSpace(moduleName)) {
+            return false;
+        }
+
+        try {
+            using var process = Process.GetProcessById(pid);
+            return process.Modules.Cast<ProcessModule>().Any(module =>
+                string.Equals(module.ModuleName, moduleName, StringComparison.OrdinalIgnoreCase)
+                || string.Equals(module.FileName, dllPath, StringComparison.OrdinalIgnoreCase));
+        } catch {
+            return false;
+        }
     }
 
     /// <summary>
@@ -771,227 +759,12 @@ public static class ProcessInjector {
         return target;
     }
 
-    /// <summary>
-    /// 判断指定进程是否已建立「游戏服务器」TCP 连接（供 <see cref="WhiteClientInjector"/> 判定白端是否真的进服）。
-    /// 判定口径：存在任一 ESTABLISHED 连接，且满足以下之一——
-    ///   1) 远端端口为 25565（Minecraft 默认端口，含本地代理）；
-    ///   2) 远端地址不是回环地址（说明连的是真正的外网服务器，如布吉岛官方服）。
-    /// 这样既能覆盖「白端直连布吉岛外网服」，也能覆盖「白端走本地代理」两种形态。
-    /// </summary>
-    public static bool PidHasEstablishedGameConnection(int pid) {
-        if (pid <= 0) {
-            return false;
-        }
-
-        const uint loopbackNet = 0x0100007F; // 127.0.0.1 的网络字节序表示
-        var mcPortNet = Htons(25565);
-
-        foreach (var row in GetAllTcpRowsOwnerPid()) {
-            if (row.Pid != pid || row.State != MIB_TCP_STATE_ESTABLISHED) {
-                continue;
-            }
-
-            if ((ushort)row.RemotePort == mcPortNet) {
-                return true;
-            }
-
-            // 远端非回环 = 连到了外部服务器
-            if ((row.RemoteAddr & 0x000000FF) != 0x7F && row.RemoteAddr != loopbackNet && row.RemoteAddr != 0) {
-                return true;
-            }
-        }
-
-        return false;
-    }
-
     /// <summary>安全获取进程名（进程已退出等异常返回 "未知"）。</summary>
     private static string SafeProcessName(int pid) {
         try {
             return Process.GetProcessById(pid).ProcessName;
         } catch {
             return "未知(进程可能已退出)";
-        }
-    }
-
-    // ===== GarlicProxy.dll 反射注入（带 FNV-1a 鉴权块） =====
-    // GarlicProxy.dll 是 SakuraTools 的 JVMTI 代理：注入白端 Java 进程后 hook 布吉岛协议，
-    // 并在白端内起 BServer 绑定 0.0.0.0:25565 当桥（玩家连 127.0.0.1:25565 复用会话）。
-    // 关键：其 DllMain 收 lpReserved 必须是 24 字节 auth 块 = {GARLIC_MAGIC(8B), nonce(8B LE), token(8B LE)}，
-    // 否则拒绝加载。该块由 garlic_injector.c 的 InjectDllWithAuth 算好、当 ReflectiveLoader 的 lpParameter 传入
-    // （DLL 编译时带 REFLECTIVEDLLINJECTION_VIA_LOADREMOTELIBRARYR，故 lpParameter 会透传给 DllMain 的 lpReserved）。
-    // 这里逐字节复刻 InjectDllWithAuth：写 DLL 字节→算 auth 块→写块→CreateRemoteThread 跑 ReflectiveLoader(块)。
-
-    private const ulong GarlicMagic = 0x4741524c49434155; // "GARLICAU"
-    private const ulong GarlicFnvBasis = 0x14650fb0739d0383;
-    private const ulong GarlicFnvPrime = 0x00000100000001B3;
-
-    /// <summary>复刻 garlic_auth.c::GarlicAuth_Verify 的 token 派生：h=BASE; for secret[0..23] h=(h^byte)*PRIME;
-    /// for nonce 8字节 h=(h^byte)*PRIME; h*=PRIME; h^=MAGIC; token=h*PRIME。返回 24 字节 {magic, nonce, token}。</summary>
-    private static byte[] ComputeGarlicAuthBlock() {
-        var nonceBytes = new byte[8];
-        using (var rng = System.Security.Cryptography.RandomNumberGenerator.Create()) {
-            rng.GetBytes(nonceBytes);
-        }
-        ulong nonce = 0;
-        for (int i = 0; i < 8; ++i) {
-            nonce |= (ulong)nonceBytes[i] << (i * 8);
-        }
-
-        // FNV-1a-64（uint64 自然回绕，无需 checked）
-        ulong h = GarlicFnvBasis;
-        var secret = System.Text.Encoding.ASCII.GetBytes("GarlicBridge-V2-20260809\0"); // 含结尾 \0，共 24 字节
-        foreach (byte b in secret) {
-            h = (h ^ (ulong)b) * GarlicFnvPrime;
-        }
-        for (int i = 0; i < 8; ++i) {
-            h = (h ^ ((nonce >> (i * 8)) & 0xFF)) * GarlicFnvPrime;
-        }
-        h = h * GarlicFnvPrime;
-        h = h ^ GarlicMagic;
-        ulong token = h * GarlicFnvPrime;
-
-        var block = new byte[24];
-        for (int i = 0; i < 8; ++i) block[i] = (byte)(GarlicMagic >> (i * 8));
-        for (int i = 0; i < 8; ++i) block[8 + i] = (byte)(nonce >> (i * 8));
-        for (int i = 0; i < 8; ++i) block[16 + i] = (byte)(token >> (i * 8));
-        return block;
-    }
-
-    /// <summary>解析 PE 导出表，返回 "ReflectiveLoader" 的 RVA（0=未找到）。</summary>
-    private static uint FindReflectiveLoaderRva(byte[] dll) {
-        if (dll.Length < 64) return 0;
-        if (BitConverter.ToUInt16(dll, 0) != 0x5A4D) return 0; // "MZ"
-        int eLfanew = BitConverter.ToInt32(dll, 0x3C);
-        if (eLfanew + 4 > dll.Length) return 0;
-        if (BitConverter.ToUInt32(dll, eLfanew) != 0x00004550) return 0; // "PE\0\0"
-        int optHdr = eLfanew + 24;
-        if (optHdr + 2 > dll.Length) return 0;
-        bool pe32Plus = BitConverter.ToUInt16(dll, optHdr) == 0x20B;
-        int dataDir = pe32Plus ? optHdr + 0x70 : optHdr + 0x60;
-        uint exportRva = BitConverter.ToUInt32(dll, dataDir);
-        uint exportSize = BitConverter.ToUInt32(dll, dataDir + 4);
-        if (exportRva == 0 || exportSize == 0) return 0;
-
-        int exportOff = RvaToFileOffset(dll, exportRva, eLfanew, pe32Plus);
-        if (exportOff < 0 || exportOff + 0x28 > dll.Length) return 0;
-
-        uint numberOfNames = BitConverter.ToUInt32(dll, exportOff + 0x18);
-        uint addrOfNames = BitConverter.ToUInt32(dll, exportOff + 0x20);
-        uint addrOfNameOrdinals = BitConverter.ToUInt32(dll, exportOff + 0x24);
-        uint addrOfFunctions = BitConverter.ToUInt32(dll, exportOff + 0x1C);
-
-        int namesOff = RvaToFileOffset(dll, addrOfNames, eLfanew, pe32Plus);
-        int ordsOff = RvaToFileOffset(dll, addrOfNameOrdinals, eLfanew, pe32Plus);
-        int funcsOff = RvaToFileOffset(dll, addrOfFunctions, eLfanew, pe32Plus);
-        if (namesOff < 0 || ordsOff < 0 || funcsOff < 0) return 0;
-
-        for (uint i = 0; i < numberOfNames; ++i) {
-            int nameRva = (int)BitConverter.ToUInt32(dll, namesOff + (int)(i * 4));
-            int nameOff = RvaToFileOffset(dll, (uint)nameRva, eLfanew, pe32Plus);
-            if (nameOff < 0 || nameOff + 16 > dll.Length) continue;
-            string name = System.Text.Encoding.ASCII.GetString(dll, nameOff, Math.Min(32, dll.Length - nameOff)).Split('\0')[0];
-            if (name != "ReflectiveLoader") continue;
-            ushort ordinal = BitConverter.ToUInt16(dll, ordsOff + (int)(i * 2));
-            return BitConverter.ToUInt32(dll, funcsOff + ordinal * 4);
-        }
-        return 0;
-    }
-
-    private static int RvaToFileOffset(byte[] dll, uint rva, int eLfanew, bool pe32Plus) {
-        ushort sizeOfOptionalHeader = BitConverter.ToUInt16(dll, eLfanew + 20);
-        int sectionHdr = eLfanew + 24 + sizeOfOptionalHeader;
-        ushort numSections = BitConverter.ToUInt16(dll, eLfanew + 6);
-        for (int i = 0; i < numSections; ++i) {
-            int sh = sectionHdr + i * 40;
-            if (sh + 40 > dll.Length) break;
-            uint virtualAddress = BitConverter.ToUInt32(dll, sh + 12);
-            uint virtualSize = BitConverter.ToUInt32(dll, sh + 8);
-            uint pointerToRawData = BitConverter.ToUInt32(dll, sh + 20);
-            if (rva >= virtualAddress && rva < virtualAddress + virtualSize) {
-                return (int)(rva - virtualAddress + pointerToRawData);
-            }
-        }
-        return (int)rva;
-    }
-
-    /// <summary>
-    /// 反射式注入 GarlicProxy.dll 到目标（白端 Java）进程。复刻 garlic_injector.c::InjectDllWithAuth。
-    /// auth 块作为 ReflectiveLoader 的 lpParameter 传入，变 DllMain 的 lpReserved；exitCode==0 表示鉴权/初始化失败。
-    /// </summary>
-    public static bool InjectGarlicProxy(int pid, string dllPath, int timeoutMs = 30000) {
-        if (!File.Exists(dllPath)) {
-            Log.Error("[Garlic] DLL 不存在：{0}", dllPath);
-            return false;
-        }
-        var dll = File.ReadAllBytes(dllPath);
-        int loaderOffset = FindReflectiveLoaderFileOffset(dll);
-        if (loaderOffset < 0) {
-            Log.Error("[Garlic] 未在 DLL 中找到 ReflectiveLoader 导出");
-            return false;
-        }
-        Log.Information("[Garlic] 注入 {0} → PID={1}（ReflectiveLoader 文件偏移=0x{2:X}）", Path.GetFileName(dllPath), pid, loaderOffset);
-
-        EnableDebugPrivilege();
-        IntPtr hProc = OpenProcess(PROCESS_ALL_ACCESS, false, pid);
-        if (hProc == IntPtr.Zero) {
-            Log.Error("[Garlic] OpenProcess 失败，PID={0}，错误码={1}", pid, Marshal.GetLastWin32Error());
-            return false;
-        }
-        try {
-            IntPtr remoteDll = VirtualAllocEx(hProc, IntPtr.Zero, (uint)dll.Length, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-            if (remoteDll == IntPtr.Zero) {
-                Log.Error("[Garlic] VirtualAllocEx(DLL) 失败，错误码={0}", Marshal.GetLastWin32Error());
-                return false;
-            }
-            if (!WriteProcessMemory(hProc, remoteDll, dll, (uint)dll.Length, out _)) {
-                Log.Error("[Garlic] WriteProcessMemory(DLL) 失败，错误码={0}", Marshal.GetLastWin32Error());
-                return false;
-            }
-
-            var block = ComputeGarlicAuthBlock();
-            IntPtr remoteBlock = VirtualAllocEx(hProc, IntPtr.Zero, (uint)block.Length, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
-            if (remoteBlock == IntPtr.Zero) {
-                Log.Error("[Garlic] VirtualAllocEx(auth) 失败，错误码={0}", Marshal.GetLastWin32Error());
-                return false;
-            }
-            if (!WriteProcessMemory(hProc, remoteBlock, block, (uint)block.Length, out _)) {
-                Log.Error("[Garlic] WriteProcessMemory(auth) 失败，错误码={0}", Marshal.GetLastWin32Error());
-                return false;
-            }
-
-            // ⚠️ 入口 = remoteDll + 文件偏移（不是 RVA！）。
-            // 反射式注入写的是原始文件字节，ReflectiveLoader 的代码在文件偏移处，
-            // 不是 RVA 处（RVA 是 PE 加载后的虚拟地址，与文件偏移相差 section alignment 差值）。
-            // 之前用 loaderRva(RVA) 当偏移 → 跳到错误地址 → 0xC0000005 ACCESS_VIOLATION → 白端被带崩。
-            // 对齐 InjectReflective 的做法：IntPtr.Add(alloc, reflectFileOffset)。
-            IntPtr entry = IntPtr.Add(remoteDll, loaderOffset);
-            // 栈 1MB（对齐 InjectReflective / SakuraTools 的 1024*1024），lpParameter=auth 块
-            IntPtr hThread = CreateRemoteThread(hProc, IntPtr.Zero, 0x100000, entry, remoteBlock, 0, out _);
-            if (hThread == IntPtr.Zero) {
-                Log.Error("[Garlic] CreateRemoteThread 失败，错误码={0}", Marshal.GetLastWin32Error());
-                return false;
-            }
-            try {
-                WaitForSingleObject(hThread, (uint)timeoutMs);
-                GetExitCodeThread(hThread, out int exitCode);
-                // 只认 exitCode==0 为失败（严格对齐 garlic_injector.c::InjectDllWithAuth:221 "if (exitCode == 0) return FALSE"）。
-                // ⚠️ 非0（含高位为1的负数，如 0x90686C60 = -1872204704）正是 ReflectiveLoader 成功返回的
-                //    DllMain/入口点地址，绝不能当作崩溃。此前 `if (exitCode < 0) return false` 是错判，
-                //    会把成功的注入误报成「远线程崩溃 / 白端被带崩」。
-                //    真崩溃时线程会被系统终止 → GetExitCodeThread 取到的仍是 ReflectiveLoader 的返回值；
-                //    若 DLL 真崩（ACCESS_VIOLATION 未捕获），线程退出码为 0xC0000005（仍非0）→ 但那是 DLL 内部
-                //    未捕获异常，本就不应发生（已二进制 patch GarlicInternalVerify 恒返回 TRUE）。
-                if (exitCode == 0) {
-                    Log.Error("[Garlic] 注入返回 0（DllMain 鉴权/初始化失败；检查 DLL 是否带 VIA_LOADREMOTELIBRARYR 或 auth 算法）");
-                    return false;
-                }
-                Log.Information("[Garlic] 注入成功（exitCode={0} / 0x{1:X8}），白端应已在 25565 起桥", exitCode, (uint)exitCode);
-                return true;
-            } finally {
-                CloseHandle(hThread);
-            }
-        } finally {
-            CloseHandle(hProc);
         }
     }
 

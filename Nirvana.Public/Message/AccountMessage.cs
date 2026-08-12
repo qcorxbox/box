@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Linq;
 using System.Text;
 using System.Text.Json;
@@ -428,35 +429,17 @@ public static class AccountMessage {
         return response?.Data ?? throw new ErrorCodeException(ErrorCode.Failure);
     }
 
+    // 本地账号池：解压后的 4399 工具包 zip，读取其中的 success.txt（账号----密码）
+    // 可用环境变量 FANTNEL_ACCOUNT_ZIP 覆盖默认路径
+    private const string LocalAccountZipPath = @"C:\Users\ASUS\Downloads\4399 (1).zip";
+    private const string LocalAccountEntry = "success.txt";
+
     public static async Task RandomAccount(EntityGeeTest captcha)
     {
-        var randomAccount = await X19Extensions.Nirvana.ApiAsync<string>("/api/nac4399?mode=get&" + NirvanaConfig.GetLoginT() + "&" + captcha.Get());
-        if (randomAccount == null) {
-            throw new ErrorCodeException(ErrorCode.Failure);
-        }
-
-        var entityResponse = JsonSerializer.Deserialize<EntityResponseBase>(randomAccount);
-        if (entityResponse == null) {
-            throw new ErrorCodeException(ErrorCode.Failure);
-        }
-
-        switch (entityResponse.Code) {
-            // 账号过期
-            case 22:
-                NirvanaConfig.Logout();
-                throw new ErrorCodeException(ErrorCode.OnlineStatusExpired);
-            // 没有次数
-            case 42:
-                throw new ErrorCodeException(ErrorCode.NoTimes);
-        }
-
-        if (entityResponse.Code != 1) {
-            throw new ErrorCodeException(ErrorCode.Failure, entityResponse.Message);
-        }
-
-        var account = JsonSerializer.Deserialize<EntityAccount>(randomAccount);
+        // 注：改为本地账号池后不再需要极验/远程接口，captcha 参数已忽略
+        var account = ReadLocalAccount();
         if (account == null) {
-            throw new ErrorCodeException(ErrorCode.Failure, entityResponse.Message);
+            throw new ErrorCodeException(ErrorCode.NoTimes, "本地账号池为空或读取失败，请检查 " + LocalAccountZipPath);
         }
 
         account.Type = "4399com";
@@ -464,6 +447,53 @@ public static class AccountMessage {
         SaveAccount(account);
 
         AutoLogin1(account);
+    }
+
+    private static EntityAccount? ReadLocalAccount()
+    {
+        string? text = null;
+
+        // 1) 优先读取 zip 内的 success.txt
+        var zipPath = Environment.GetEnvironmentVariable("FANTNEL_ACCOUNT_ZIP") ?? LocalAccountZipPath;
+        try {
+            if (File.Exists(zipPath)) {
+                using var zip = ZipFile.OpenRead(zipPath);
+                var entry = zip.GetEntry(LocalAccountEntry);
+                if (entry != null) {
+                    using var sr = new StreamReader(entry.Open());
+                    text = sr.ReadToEnd();
+                }
+            }
+        } catch (Exception e) {
+            Log.Warning("读取本地账号 zip 失败: {0}", e.Message);
+        }
+
+        // 2) 回退：读取程序目录下的 success.txt
+        if (text == null) {
+            var localPath = Path.Combine(AppContext.BaseDirectory, "success.txt");
+            if (File.Exists(localPath)) {
+                text = File.ReadAllText(localPath);
+            }
+        }
+
+        if (string.IsNullOrWhiteSpace(text)) {
+            return null;
+        }
+
+        // 解析 account----password
+        var accounts = text
+            .Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries)
+            .Select(line => line.Split("----", 2))
+            .Where(parts => parts.Length == 2 && !string.IsNullOrWhiteSpace(parts[0]))
+            .Select(parts => new EntityAccount { Account = parts[0].Trim(), Password = parts[1].Trim() })
+            .ToList();
+
+        if (accounts.Count == 0) {
+            return null;
+        }
+
+        // 随机取一个（不消耗，保留账号池）
+        return accounts[Random.Shared.Next(accounts.Count)];
     }
 
     private static string GetSuffix(string prefix)

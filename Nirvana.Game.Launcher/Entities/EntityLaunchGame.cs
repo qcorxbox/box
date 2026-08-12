@@ -126,31 +126,4 @@ public class EntityLaunchGame {
     /// 由 Q盒 设置中的 custom_client_path 注入。
     /// </summary>
     public string LaunchPath { get; set; } = string.Empty;
-
-    /// <summary>
-    /// GarlicProxy 模式：启动白端时把 <see cref="MatrixShadowModsSrc"/> 指定目录里的模组
-    /// （默认 E:\托盒\mods）拷进本白端 .minecraft/mods。必须在 ApplyCoreMods 之后、JVM 启动之前执行，
-    /// 否则会被「不兼容大模组」清理逻辑删掉。由 LaunchMessage 在 GarlicProxy 模式下置 true。
-    /// </summary>
-    public bool CopyShadowMods { get; set; }
-
-    /// <summary>
-    /// GarlicProxy 模式下要拷入白端 mods 的源目录（默认 E:\托盒\mods），可由 matrix_shadow_mods_src 覆盖。
-    /// </summary>
-    public string MatrixShadowModsSrc { get; set; } = string.Empty;
-
-    /// <summary>
-    /// 预置白端（MASS 影子端）模式：游戏实例(.minecraft)已完整存在于 <see cref="PrebuiltGameDir"/>，
-    /// 由 Q盒 直接启动该目录、不再走 InstallerService 的 CDN 下载/拷贝流程（文件夹自包含
-    /// versions/libraries/assets/mods/natives）。配合 matrix_garlic_proxy_enabled 实现
-    /// "启动影子端按钮 → 拉起 MASS 影子端 → 注入 GarlicProxy.dll 桥接"。
-    /// 仅对 布吉岛(net) 白端生效；目录路径可由 matrix_shadow_gamedir 覆盖。
-    /// </summary>
-    public bool UsePrebuiltGameDir { get; set; }
-
-    /// <summary>
-    /// 预置白端 .minecraft 目录的完整绝对路径（如 E:\托盒\shadow\.minecraft）。
-    /// 为空时视为未配置预置目录。
-    /// </summary>
-    public string PrebuiltGameDir { get; set; } = string.Empty;
 }

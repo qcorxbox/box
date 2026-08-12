@@ -20,10 +20,4 @@
         <!--        <ProjectReference Include="..\Nirvana.Chat\Nirvana.Chat.csproj"/>-->
     </ItemGroup>
 
-    <!-- 排除已废弃的裸 TCP 中继实现（MatrixShadowProxy）：占号复用会话应由 Q盒 自身 Interceptor/GameConnection
-         接管链路实现（MASS 逻辑）。此文件因 safe-delete 钩子无法物理删除，故仅排除出编译，逻辑不再进入产物。 -->
-    <ItemGroup>
-        <Compile Remove="Connection\MatrixShadowProxy.cs" />
-    </ItemGroup>
-
 </Project>

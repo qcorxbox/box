@@ -70,6 +70,9 @@ public static class GameVersionConverter {
             "21",
             EnumGameVersion.V_1_20
         }, {
+            "1.20.1",
+            EnumGameVersion.V_1_20_1
+        }, {
             "22",
             EnumGameVersion.V_1_20_6
         }, {

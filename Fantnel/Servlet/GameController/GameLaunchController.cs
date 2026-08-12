@@ -2,7 +2,6 @@
 using Nirvana.Common.Utils.CodeTools;
 using Nirvana.Public.Manager;
 using Nirvana.Public.Message;
-using Nirvana.Game.Launcher.Matrix;
 
 namespace Fantnel.Servlet.GameController;
 
@@ -57,40 +56,6 @@ public class GameLaunchController : ControllerBase {
             machine_code = result.MachineCode,
             reason = result.Reason,
             process_name = result.ProcessName
-        }));
-    }
-
-    // ---------------- 白端手动注入（等进布吉岛后由用户点按钮触发） ----------------
-
-    /// <summary>轮询白端状态：是否开窗、是否已进布吉岛、是否可注入。前端弹窗每秒调用一次。</summary>
-    [HttpGet("/api/gamelaunch/white/status")]
-    public IActionResult WhiteInjectStatus([FromQuery] int pid = -1)
-    {
-        var s = WhiteClientInjector.GetStatus(pid);
-        return Ok(Code.ToJson(ErrorCode.Success, new {
-            pid = s.Pid,
-            alive = s.ProcessAlive,
-            window_ready = s.WindowReady,
-            in_bujidao = s.InBujidao,
-            has_connection = s.HasConnection,
-            injected = s.Injected,
-            can_inject = s.CanInject,
-            window_title = s.WindowTitle,
-            message = s.Message,
-            dll = s.DllPath
-        }));
-    }
-
-    /// <summary>用户点击「已进入布吉岛，立即注入」按钮时调用。force=true 可跳过时机校验强行注入。</summary>
-    [HttpGet("/api/gamelaunch/white/inject")]
-    public IActionResult WhiteInject([FromQuery] int pid = -1, [FromQuery] bool force = false)
-    {
-        var (ok, reason, dll) = WhiteClientInjector.InjectWhite(pid, force);
-        return Ok(Code.ToJson(ok ? ErrorCode.Success : ErrorCode.Failure, new {
-            ok,
-            reason,
-            dll,
-            pid = pid > 0 ? pid : WhiteClientInjector.TrackedPid
         }));
     }
 }
